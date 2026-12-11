@@ -248,7 +248,10 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
       encoderSelect.disabled = !encoders.length;
     }
     if (shown) {
-      setChannelStatus(adapter, "Streaming " + shown + " on /" + adapter, false);
+      let text = "Streaming " + shown + " on /" + adapter;
+      if (entry.bitrateKbps) text += " · " + entry.bitrateKbps + " kbps";
+      if (entry.rawBitrateKbps) text += " (raw " + entry.rawBitrateKbps + " kbps)";
+      setChannelStatus(adapter, text, false);
     } else {
       setChannelStatus(adapter, "No channel selected on this adapter", false);
     }
@@ -258,21 +261,36 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     (state.adapters || []).forEach((entry) => renderAdapterControls(entry, state.channels, state.encoders));
   }
 
+  function applyState(state) {
+    (state.adapters || []).forEach((entry) => {
+      currentChannels[String(entry.stream)] = entry.channel || entry.desired || "";
+      currentEncoders[String(entry.stream)] = entry.encoder || entry.desiredEncoder || "";
+    });
+    renderChannelControls(state);
+  }
+
   async function loadServerState() {
     try {
       const res = await fetch("/api/state", { cache: "no-store" });
       if (!res.ok) throw new Error("HTTP " + res.status);
       const state = await res.json();
-      (state.adapters || []).forEach((entry) => {
-        currentChannels[String(entry.stream)] = entry.channel || entry.desired || "";
-        currentEncoders[String(entry.stream)] = entry.encoder || entry.desiredEncoder || "";
-      });
-      renderChannelControls(state);
+      applyState(state);
       return state;
     } catch (error) {
       console.warn("Could not load server state:", error);
       STREAMS.forEach((stream) => setChannelStatus(stream, "Server state unavailable — using stream /" + stream, true));
       return null;
+    }
+  }
+
+  // Periodic refresh (bitrates, channel/encoder changes made elsewhere);
+  // failures keep the last known values on screen.
+  async function pollServerState() {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (res.ok) applyState(await res.json());
+    } catch (error) {
+      console.warn("State poll failed:", error);
     }
   }
 
@@ -518,10 +536,31 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
         else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) player.recoverMediaError();
       });
       player.on(Hls.Events.BUFFER_CODECS, (_event, data) => {
-        setCodecs(id, {
-          video: data.video && (data.video.codec || data.video.levelCodec),
-          audio: data.audio && (data.audio.codec || data.audio.levelCodec)
-        });
+        // hls.js reports separate video/audio tracks for TS segments, but a
+        // single combined "audiovideo" track (codec "avc1...,mp4a...") for
+        // muxed fMP4 segments — split the combined string by codec kind.
+        const patch = {};
+        const fromTrack = (track, kind) => {
+          if (!track) return;
+          const codec = track.codec || track.levelCodec;
+          if (!codec) return;
+          if (kind) {
+            patch[kind] = codec;
+          } else {
+            const parts = splitCodecs(codec);
+            if (parts.video.length) patch.video = parts.video;
+            if (parts.audio.length) patch.audio = parts.audio;
+          }
+        };
+        fromTrack(data.video, "video");
+        fromTrack(data.audio, "audio");
+        fromTrack(data.audiovideo, null);
+        if (data.tracks) {
+          fromTrack(data.tracks.video, "video");
+          fromTrack(data.tracks.audio, "audio");
+          fromTrack(data.tracks.audiovideo, null);
+        }
+        if (patch.video || patch.audio) setCodecs(id, patch);
       });
       player.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
         const level = player.levels && player.levels[data.level];
@@ -638,6 +677,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     });
     managed.forEach((stream) => (GROUP_IDS[stream] || []).forEach((id) => { if (initializers[id]) initializers[id](); }));
   });
+  setInterval(pollServerState, 2000);
 })();
 </script>
 </body>

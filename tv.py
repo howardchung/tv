@@ -226,6 +226,37 @@ state_lock = threading.Lock()
 line_queue = queue.Queue()
 
 
+class Throughput:
+    """Rolling-window byte counter for live bitrate display (per-second buckets)."""
+
+    def __init__(self, window=10):
+        self.window = window
+        self.lock = threading.Lock()
+        self.buckets = {}  # int(epoch second) -> bytes
+
+    def add(self, n):
+        if n <= 0:
+            return
+        sec = int(time.time())
+        with self.lock:
+            self.buckets[sec] = self.buckets.get(sec, 0) + n
+
+    def reset(self):
+        with self.lock:
+            self.buckets.clear()
+
+    def kbps(self):
+        now = int(time.time())
+        with self.lock:
+            for sec in [s for s in self.buckets if s <= now - self.window]:
+                del self.buckets[sec]
+            if not self.buckets:
+                return 0
+            total = sum(self.buckets.values())
+            span = min(self.window, now - min(self.buckets) + 1)
+            return total * 8 // span // 1000
+
+
 class Fanout:
     """One-to-many live stream fan-out (replaces broadcast.js).
 
@@ -363,6 +394,7 @@ def _pump_raw(tuner, generation, epoch, src, dst):
                 break
             if not tuner.raw_fanout.publish(chunk, epoch):
                 break
+            tuner.raw_counter.add(len(chunk))
             view = memoryview(chunk)
             while view:
                 view = view[os.write(dst.fileno(), view):]
@@ -391,6 +423,7 @@ def _pump_ts(tuner, generation, epoch, src):
                 break
             if not tuner.ts_fanout.publish(chunk, epoch):
                 break
+            tuner.ts_counter.add(len(chunk))
     except Exception as e:
         print(f"[{tuner.name}] TS fan-out reader stopping: {e!r}", flush=True)
     finally:
@@ -412,6 +445,8 @@ class Tuner:
         self.ffmpeg_proc = None
         self.raw_fanout = Fanout()
         self.ts_fanout = Fanout()
+        self.raw_counter = Throughput()
+        self.ts_counter = Throughput()
         # Generation token (pipeline start epoch-ms) embedded in segment
         # filenames; unique per launch, so segment URLs are never reused
         # and the segments are safe to cache immutably.
@@ -445,7 +480,9 @@ class Tuner:
         return {'adapter': int(self.adapter), 'stream': self.name,
                 'channel': self.current, 'desired': self.desired,
                 'encoder': self.encoder, 'desiredEncoder': self.desired_encoder,
-                'generation': self.gen_token}
+                'generation': self.gen_token,
+                'bitrateKbps': self.ts_counter.kbps(),
+                'rawBitrateKbps': self.raw_counter.kbps()}
 
 
 tuners = {a: Tuner(a) for a in ADAPTERS}
@@ -587,6 +624,8 @@ def launch(tuner):
 
     tuner.procs.extend([zap, ffmpeg])
     tuner.threads.extend([raw_thread, ts_thread])
+    tuner.raw_counter.reset()
+    tuner.ts_counter.reset()
     tuner.ffmpeg_proc = ffmpeg
     tuner.started = time.time()
     tuner.restart_not_before = 0.0
