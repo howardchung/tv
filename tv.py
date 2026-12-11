@@ -1,59 +1,421 @@
-import requests
-import subprocess
-import time
-import os
-import signal
-import atexit
+import gzip
 import json
-import sys
-import io
+import mimetypes
+import os
 import re
+import subprocess
+import sys
 import shlex
 import queue
 import threading
+import time
 from collections import deque
+from email.utils import formatdate, parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
 
-try:
-    adapter = sys.argv[1]
-except:
-    adapter = "0"
+HERE = os.path.dirname(os.path.abspath(__file__))
+CHANNELS_FILE = os.path.join(HERE, 'channels.conf')
+INDEX_FILE = os.path.join(HERE, 'index.html')
+basepath = os.environ.get('TV_BASEPATH', '/var/www/html/')
+if not basepath.endswith('/'):
+    basepath += '/'
+# Channel selections persist here across restarts (per adapter), unless
+# overridden by $TV_STATE_FILE, $TV_CHANNEL_<adapter>, argv, etc. (see below).
+STATE_FILE = os.environ.get('TV_STATE_FILE', os.path.join(HERE, 'channels-state.json'))
 
-# The pipeline: dvbv5-zap | node broadcast.js | ffmpeg
-procs = []
-ffmpeg_proc: subprocess.Popen = None
-basepath = '/var/www/html/'
 
-url = "https://backend.watchparty.me/roomData/alike-week-recognize"
-if adapter == "1":
-    url = "https://backend.watchparty.me/roomData/supreme-faucet-kneel"
+def parse_adapters():
+    """Adapters to run: argv[1] is a comma-separated list ('0', '1', '0,1').
 
-startTime = time.time()
+    With no argument both adapters run in this one process; pass a single
+    adapter to run just that tuner (e.g. on a machine with only one).
+    """
+    if len(sys.argv) > 1 and sys.argv[1].strip():
+        adapters = []
+        for part in sys.argv[1].split(','):
+            part = part.strip()
+            if part.isdigit():
+                adapters.append(part)
+            elif part:
+                print(f"Ignoring non-numeric adapter {part!r}")
+        if adapters:
+            return adapters
+    return ['0', '1']
+
+
+ADAPTERS = parse_adapters()
+
+
+def load_channels(path=CHANNELS_FILE):
+    """Channel names from channels.conf (first field of each line), de-duplicated."""
+    names = []
+    seen = set()
+    try:
+        with open(path) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                # w_scan2 pads names with spaces; dvbv5-zap matches the stripped name.
+                name = line.split(':', 1)[0].strip()
+                if name and name not in seen:
+                    seen.add(name)
+                    names.append(name)
+    except OSError as e:
+        print(f"Could not read {path}: {e}")
+    return names
+
+
+CHANNEL_LIST = load_channels()
+CHANNEL_SET = set(CHANNEL_LIST)
+
+
+def load_persisted_channels(path=STATE_FILE, quiet=False):
+    """Persisted channel per adapter from the state file: {'0': name, '1': name}."""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        if not quiet:
+            print(f"Ignoring unreadable state file {path}: {e}")
+        return {}
+    if not isinstance(data, dict):
+        if not quiet:
+            print(f"Ignoring malformed state file {path}: expected a JSON object")
+        return {}
+    return {str(k): v for k, v in data.items() if isinstance(v, str)}
+
+
+PERSISTED_CHANNELS = load_persisted_channels()
+_save_lock = threading.Lock()
+
+
+def save_persisted_channels():
+    """Write the current selections to STATE_FILE atomically, merging with
+    entries for adapters this process doesn't manage (single-adapter mode)."""
+    global _save_lock
+    with _save_lock:
+        with state_lock:
+            current = {a: tuners[a].desired for a in ADAPTERS}
+        data = load_persisted_channels(quiet=True)
+        data.update(current)
+        tmp = f"{STATE_FILE}.tmp{os.getpid()}"
+        try:
+            with open(tmp, 'w') as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+                f.write('\n')
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, STATE_FILE)
+        except OSError as e:
+            print(f"WARNING: could not persist channel selection to {STATE_FILE}: {e}", flush=True)
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def initial_channel_for(adapter):
+    """Initial channel, in precedence order:
+    1. explicit $TV_CHANNEL_<adapter> (or argv[2] / $TV_CHANNEL in single-adapter mode)
+    2. the persisted selection from STATE_FILE
+    3. the first entry in channels.conf
+    """
+    explicit = os.environ.get(f'TV_CHANNEL_{adapter}', '')
+    if not explicit and len(ADAPTERS) == 1:
+        explicit = sys.argv[2] if len(sys.argv) > 2 else os.environ.get('TV_CHANNEL', '')
+    persisted = PERSISTED_CHANNELS.get(adapter, '')
+    if explicit in CHANNEL_SET:
+        if persisted in CHANNEL_SET and persisted != explicit:
+            print(f"Adapter {adapter}: initial channel {explicit!r} overrides persisted {persisted!r}")
+        return explicit
+    if explicit:
+        print(f"Ignoring unknown initial channel {explicit!r} for adapter {adapter}")
+    if persisted in CHANNEL_SET:
+        print(f"Adapter {adapter}: restored persisted channel {persisted!r}")
+        return persisted
+    if persisted:
+        print(f"Ignoring unknown persisted channel {persisted!r} for adapter {adapter}")
+    return CHANNEL_LIST[0] if CHANNEL_LIST else ''
+
 
 # Only restart on "Non-monotonic DTS" after this many seconds of uptime,
 # and only if it's logged DTS_MAX_COUNT times within DTS_WINDOW seconds
 DTS_GRACE_PERIOD = 3600
 DTS_MAX_COUNT = 5
 DTS_WINDOW = 60
-dts_times = deque()
 
-# Channel ids come from remote data (WatchParty room) and end up in argv and
-# filenames, so only allow a conservative character set. Must start with an
-# alphanumeric so it can't be mistaken for a command-line option.
-SAFE_ID = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+mimetypes.add_type('application/vnd.apple.mpegurl', '.m3u8')
+mimetypes.add_type('application/dash+xml', '.mpd')
+mimetypes.add_type('video/mp2t', '.ts')
+mimetypes.add_type('video/mp4', '.m4s')
 
-# ffmpeg stderr lines, filled by a reader thread so the main loop never blocks on the pipe
+# The web UI (HTTP handler threads) only ever sets Tuner.desired; the main
+# loop owns the subprocesses and performs the actual restarts.
+state_lock = threading.Lock()
+
+# ffmpeg stderr lines from all tuners: (tuner, generation, line), filled by
+# reader threads so the main loop never blocks on a pipe.
 line_queue = queue.Queue()
 
 
-def kill():
-    # Stop the whole pipeline (we no longer have a shell to do it for us), then exit.
-    # Under systemd, Restart=always brings the script back up.
-    for p in procs:
+class Fanout:
+    """One-to-many live stream fan-out (replaces broadcast.js).
+
+    A single reader thread publishes chunks; each HTTP client subscribes
+    with its own bounded queue. A client that can't keep up drops its
+    oldest chunks (staying at the live edge) instead of stalling the
+    publisher or buffering without bound.
+    """
+
+    def __init__(self, max_chunks=32):
+        self.max_chunks = max_chunks
+        self.subscribers = set()
+        self.generation = 0
+        self.lock = threading.Lock()
+
+    def begin(self):
+        """Start a new epoch (each pipeline launch); returns its generation."""
+        with self.lock:
+            self.generation += 1
+            return self.generation
+
+    def finish(self, generation):
+        """End an epoch (reader EOF); no-op if a newer epoch already began."""
+        with self.lock:
+            if generation == self.generation:
+                self._close_locked()
+
+    def close(self):
+        with self.lock:
+            self._close_locked()
+
+    def _close_locked(self):
+        self.generation += 1
+        subscribers = list(self.subscribers)
+        self.subscribers.clear()
+        for q in subscribers:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(None)
+                except (queue.Empty, queue.Full):
+                    pass
+
+    def subscribe(self):
+        q = queue.Queue(maxsize=self.max_chunks)
+        with self.lock:
+            self.subscribers.add(q)
+            return q, self.generation
+
+    def unsubscribe(self, q):
+        with self.lock:
+            self.subscribers.discard(q)
+
+    def publish(self, chunk, generation):
+        """Deliver a chunk to all subscribers. False if this epoch is stale."""
+        with self.lock:
+            if generation != self.generation:
+                return False
+            subscribers = list(self.subscribers)
+        for q in subscribers:
+            try:
+                q.put_nowait(chunk)
+            except queue.Full:
+                # Slow client: drop its oldest chunk and keep the new one,
+                # so it stays near the live edge instead of falling behind.
+                try:
+                    q.get_nowait()
+                    q.put_nowait(chunk)
+                except (queue.Empty, queue.Full):
+                    pass
+        return True
+
+
+def stream_fanout(handler, fanout):
+    """Serve one fan-out stream as HTTP/1.1 chunked, until it ends or the client goes away."""
+    handler.protocol_version = "HTTP/1.1"
+    handler.send_response(200)
+    handler.send_header('Access-Control-Allow-Origin', '*')
+    handler.send_header('Content-Type', 'video/mp2t')
+    handler.send_header('Cache-Control', 'no-store')
+    handler.send_header('Transfer-Encoding', 'chunked')
+    handler.end_headers()
+    if handler.command == 'HEAD':
+        return
+
+    q, generation = fanout.subscribe()
+    try:
+        while True:
+            try:
+                item = q.get(timeout=2)
+            except queue.Empty:
+                if fanout.generation != generation:
+                    break
+                continue
+            if item is None:
+                break
+            handler.wfile.write(f"{len(item):x}\r\n".encode() + item + b"\r\n")
+            handler.wfile.flush()
+        handler.wfile.write(b"0\r\n\r\n")
+        handler.wfile.flush()
+    except (BrokenPipeError, ConnectionResetError, OSError):
+        pass
+    finally:
+        fanout.unsubscribe(q)
+
+
+def make_stream_handler(fanout):
+    class StreamHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        server_version = "tv.py/1.0"
+
+        def log_message(self, fmt, *args):
+            try:
+                print(f"{self.address_string()} {fmt % args}", flush=True)
+            except Exception:
+                pass
+
+        def do_GET(self):
+            stream_fanout(self, fanout)
+
+        def do_HEAD(self):
+            stream_fanout(self, fanout)
+
+    return StreamHandler
+
+
+def _pump_raw(tuner, generation, epoch, src, dst):
+    """zap.stdout -> ffmpeg stdin (passthrough) and -> raw HTTP subscribers."""
+    try:
+        while tuner.generation == generation:
+            chunk = src.read1(65536)
+            if not chunk:
+                break
+            if not tuner.raw_fanout.publish(chunk, epoch):
+                break
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(dst.fileno(), view):]
+    except Exception as e:
+        print(f"[{tuner.name}] raw fan-out reader stopping: {e!r}", flush=True)
+    finally:
+        tuner.raw_fanout.finish(epoch)
+        # Closing zap's stdout gives zap SIGPIPE if it's still running;
+        # closing ffmpeg's stdin gives ffmpeg EOF if zap ended first.
+        try:
+            src.close()
+        except Exception:
+            pass
+        try:
+            dst.close()
+        except Exception:
+            pass
+
+
+def _pump_ts(tuner, generation, epoch, src):
+    """ffmpeg.stdout -> encoded-TS HTTP subscribers."""
+    try:
+        while tuner.generation == generation:
+            chunk = src.read1(65536)
+            if not chunk:
+                break
+            if not tuner.ts_fanout.publish(chunk, epoch):
+                break
+    except Exception as e:
+        print(f"[{tuner.name}] TS fan-out reader stopping: {e!r}", flush=True)
+    finally:
+        tuner.ts_fanout.finish(epoch)
+        try:
+            src.close()
+        except Exception:
+            pass
+
+
+class Tuner:
+    """One adapter's pipeline: dvbv5-zap -> ffmpeg, fanned out in-process."""
+
+    def __init__(self, adapter):
+        self.adapter = adapter
+        self.name = adapter  # stream name: 0.m3u8, 0.mpd, 0.ts, ...
+        self.procs = []
+        self.threads = []
+        self.ffmpeg_proc = None
+        self.raw_fanout = Fanout()
+        self.ts_fanout = Fanout()
+        self.started = time.time()
+        self.generation = 0  # bumped on stop so stale stderr lines are dropped
+        self.dts_times = deque()
+        self.current = initial_channel_for(adapter)
+        self.desired = self.current
+        self.restart_requested = threading.Event()
+        self.restart_not_before = 0.0
+
+    @property
+    def raw_port(self):
+        return 8080 + int(self.adapter)
+
+    @property
+    def ts_port(self):
+        return 8180 + int(self.adapter)
+
+    def request_restart(self):
+        # Don't hammer a tuner whose pipeline died almost immediately;
+        # defer (per-tuner, so the other adapter keeps running meanwhile).
+        if time.time() - self.started < 3:
+            self.restart_not_before = max(self.restart_not_before, self.started + 3)
+        self.restart_requested.set()
+
+    def to_json(self):
+        return {'adapter': int(self.adapter), 'stream': self.name,
+                'channel': self.current, 'desired': self.desired}
+
+
+tuners = {a: Tuner(a) for a in ADAPTERS}
+
+
+def get_state():
+    with state_lock:
+        adapters = [tuners[a].to_json() for a in ADAPTERS]
+    return {'adapters': adapters, 'channels': CHANNEL_LIST}
+
+
+def resolve_tuner(adapter_name):
+    """Map a requested adapter to a Tuner; None means 'the only one' if unambiguous."""
+    if adapter_name in (None, ''):
+        if len(tuners) == 1:
+            return next(iter(tuners.values()))
+        return None
+    return tuners.get(str(adapter_name))
+
+
+def request_channel(adapter_name, channel_name):
+    """Record a channel change from the web UI. Returns an error string, or None."""
+    tuner = resolve_tuner(adapter_name)
+    if tuner is None:
+        return f'unknown or missing adapter {adapter_name!r}'
+    if channel_name not in CHANNEL_SET:
+        return f'unknown channel {channel_name!r}'
+    with state_lock:
+        tuner.desired = channel_name
+    print(f"Channel change requested: adapter {tuner.adapter}, channel {channel_name!r}")
+    save_persisted_channels()
+    return None
+
+
+def stop_pipeline(tuner):
+    tuner.generation += 1
+    for p in tuner.procs:
         try:
             p.terminate()
         except Exception:
             pass
-    for p in procs:
+    for p in tuner.procs:
         try:
             p.wait(timeout=5)
         except Exception:
@@ -61,21 +423,29 @@ def kill():
                 p.kill()
             except Exception:
                 pass
-    sys.exit()
+    tuner.procs.clear()
+    tuner.ffmpeg_proc = None
+    for t in tuner.threads:
+        t.join(timeout=3)
+    tuner.threads.clear()
+    tuner.raw_fanout.close()
+    tuner.ts_fanout.close()
 
 
-def read_stderr(stream):
-    for line in iter(stream.readline, ''):
-        line_queue.put(line)
+def read_stderr(tuner, generation, stream):
+    for raw_line in iter(stream.readline, b''):
+        line_queue.put((tuner, generation, raw_line.decode('utf-8', 'replace')))
 
 
-def launch(id):
-    global ffmpeg_proc
-    if not id:
+def launch(tuner):
+    channel = tuner.current
+    if not channel or channel not in CHANNEL_SET:
+        print(f"[{tuner.name}] Refusing to launch, unknown channel: {channel!r}")
         return
-    if not SAFE_ID.match(id):
-        print(f"Refusing to launch, unsafe channel id: {id!r}")
-        return
+
+    # ffmpeg output files are named after the adapter, not the channel,
+    # so the URLs (0.m3u8, 1.mpd, ...) stay stable when the channel changes.
+    name = tuner.name
 
     #-vf scale=-1:720
     encode1 = '-c:v copy'
@@ -86,24 +456,19 @@ def launch(id):
     encode6 = '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v hevc_vaapi -sei -a53_cc -g 30 -qp 26'
     encode7 = '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v av1_vaapi -sei -a53_cc -g 30 -qp 26'
 
-    container_dash = rf'-f dash -seg_duration 6 -window_size 100 -init_seg_name "{id}_init_\$RepresentationID\$.\$ext\$" -media_seg_name "{id}_chunk_\$RepresentationID\$-\$Number\$.\$ext\$"' # -tag:v av01 -tag:v hvc1 -tag:a mp4a
-    container_flv = '-f flv'
-    container_fmp4 = '-f mp4 -movflags frag_keyframe+empty_moov'
-    outname_hls = basepath + id + '.m3u8'
-    outname_dash = basepath + id + '.mpd'
-    outname3 = 'rtmp://5.78.115.83:5000'
+    outname_hls = basepath + name + '.m3u8'
+    outname_dash = basepath + name + '.mpd'
 
     # One encode, three outputs via the tee muxer. Per-output options go in [brackets]
-    # joined by ':', outputs are joined by '|'. No shell is involved, so the $ in the
-    # DASH templates needs no escaping. `id` is restricted by SAFE_ID, so it can't
-    # contain any of the tee-special characters (: , | [ ] \\).
-    tee_hls = f'[f=hls:hls_time=6:hls_list_size=4800:hls_flags=delete_segments+append_list:hls_segment_type=fmp4:hls_fmp4_init_filename={id}_init.mp4]{outname_hls}'
-    tee_dash = f'[f=dash:seg_duration=6:window_size=100:extra_window_size=1:init_seg_name={id}_init_$RepresentationID$.mp4:media_seg_name={id}_chunk_$RepresentationID$-$Number$.$ext$]{outname_dash}'
-    tee_ts = '[f=mpegts]pipe:1'  # served over HTTP by a second broadcast.js
+    # joined by ':', outputs are joined by '|'. `name` is the numeric adapter id,
+    # so it can't contain any tee-special characters (: , | [ ] \).
+    tee_hls = f'[f=hls:hls_time=6:hls_list_size=4800:hls_flags=delete_segments+append_list:hls_segment_type=fmp4:hls_fmp4_init_filename={name}_init.mp4]{outname_hls}'
+    tee_dash = f'[f=dash:seg_duration=6:window_size=100:extra_window_size=1:init_seg_name={name}_init_$RepresentationID$.mp4:media_seg_name={name}_chunk_$RepresentationID$-$Number$.$ext$]{outname_dash}'
+    tee_ts = '[f=mpegts]pipe:1'  # fanned out in-process to /<adapter>.ts
     container_tee = ['-map', '0:v:0', '-map', '0:a:0', '-f', 'tee', f'{tee_hls}|{tee_dash}|{tee_ts}']
 
     encode = encode6
-    if adapter == "1":
+    if tuner.adapter == "1":
         encode = encode2
 
     # -flags +global_header (below) puts SPS/PPS in the encoder extradata. Without it the tee muxer
@@ -113,88 +478,333 @@ def launch(id):
     if 'hevc' in encode or 'x265' in encode:
         tags = ['-tag:v', 'hvc1', *tags]
 
-    port = str(8080 + int(adapter))
-    ts_port = str(8180 + int(adapter))  # HTTP port for the mpegts output
-
     # No shell: every argument is passed as a separate argv entry, so nothing in
-    # `id` can be interpreted as shell syntax.
+    # `channel` can be interpreted as shell syntax. `channel` is additionally
+    # restricted to names parsed from channels.conf (CHANNEL_SET).
     zap = subprocess.Popen(
-        ['dvbv5-zap', f'--adapter={adapter}', '--input-format=ZAP', '-c', 'channels.conf', '-o', '-', id],
+        ['dvbv5-zap', f'--adapter={tuner.adapter}', '--input-format=ZAP', '-c', CHANNELS_FILE, '-o', '-', channel],
         stdout=subprocess.PIPE,
     )
-    node = subprocess.Popen(
-        ['node', 'broadcast.js', port],
-        stdin=zap.stdout, stdout=subprocess.PIPE,
-    )
-    zap.stdout.close()  # so zap gets SIGPIPE if node exits
     ffmpeg = subprocess.Popen(
         ['ffmpeg', '-i', 'pipe:', *shlex.split(encode), '-c:a', 'aac', '-ac', '2', '-r', '30', '-flags', '+global_header', *tags, *container_tee],
-        stdin=node.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
-    node.stdout.close()  # so node gets SIGPIPE if ffmpeg exits
 
-    # ffmpeg's stdout carries the mpegts stream, serve it over HTTP
-    ts_node = subprocess.Popen(
-        ['node', 'broadcast.js', ts_port],
-        stdin=ffmpeg.stdout, stdout=subprocess.DEVNULL,
-    )
-    ffmpeg.stdout.close()  # so ffmpeg gets SIGPIPE if the ts server exits
+    # In-process fan-out (formerly two broadcast.js processes per tuner):
+    # the raw reader feeds ffmpeg's stdin, both readers feed HTTP subscribers.
+    raw_epoch = tuner.raw_fanout.begin()
+    ts_epoch = tuner.ts_fanout.begin()
+    raw_thread = threading.Thread(
+        target=_pump_raw, args=(tuner, tuner.generation, raw_epoch, zap.stdout, ffmpeg.stdin), daemon=True)
+    ts_thread = threading.Thread(
+        target=_pump_ts, args=(tuner, tuner.generation, ts_epoch, ffmpeg.stdout), daemon=True)
+    raw_thread.start()
+    ts_thread.start()
 
-    procs.extend([zap, node, ffmpeg, ts_node])
-    ffmpeg_proc = ffmpeg
-    threading.Thread(target=read_stderr, args=(ffmpeg.stderr,), daemon=True).start()
-
-
-def getChannel():
-    data = requests.get(url, timeout=5).json()["video"]
-    return data.split(".m3u8")[0].split("/")[-1]
-
-
-def handle_line(line):
-    print(line.rstrip())
-    if "Non-monotonic DTS" in line and time.time() - startTime > DTS_GRACE_PERIOD:
-        now = time.time()
-        dts_times.append(now)
-        while dts_times and now - dts_times[0] > DTS_WINDOW:
-            dts_times.popleft()
-        if len(dts_times) >= DTS_MAX_COUNT:
-            print(f"{len(dts_times)} Non-monotonic DTS warnings in {DTS_WINDOW}s, restarting")
-            kill()
+    tuner.procs.extend([zap, ffmpeg])
+    tuner.threads.extend([raw_thread, ts_thread])
+    tuner.ffmpeg_proc = ffmpeg
+    tuner.started = time.time()
+    tuner.restart_not_before = 0.0
+    tuner.dts_times.clear()
+    threading.Thread(target=read_stderr, args=(tuner, tuner.generation, ffmpeg.stderr), daemon=True).start()
+    print(f"[{name}] Pipeline started: adapter {tuner.adapter}, channel {channel!r}, stream /{name}")
 
 
-curr = getChannel()
-launch(curr)
-lastTime = time.time()
-while True:
-    now = time.time()
-    if now - lastTime > 3:
-        lastTime = now
-        # delete old files periodically
-        # deleting * also removes mp4 init segments, so touch them periodically
-        subprocess.run(f'touch {basepath}/*.mp4', shell=True)
-        subprocess.run(f'find {basepath}/ -name "*" -mmin +1440 -delete', shell=True)
+def cleanup_old_files():
+    # Keep the .mp4 init segments alive (the playlists reference them), and
+    # delete anything untouched for a day, mirroring the old shell one-liners.
+    cutoff = time.time() - 1440 * 60
+    try:
+        names = os.listdir(basepath)
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(basepath, name)
         try:
-            new = getChannel()
-            if new != curr:
-                # New channel, restart
-                kill()
-        except Exception as e:
-            # Catch exceptions here to avoid restarting on HTTP errors, e.g. WatchParty restarts
-            print(e)
-            print("Exception fetching new channel, continuing")
-
-    # If any stage of the pipeline has exited, the stream is broken, restart
-    if any(p.poll() is not None for p in procs):
-        kill()
-
-    if ffmpeg_proc:
-        # Wait up to 1s for ffmpeg output, then drain whatever else is queued.
-        # The timeout means the checks above still run if ffmpeg goes silent.
-        try:
-            handle_line(line_queue.get(timeout=1))
-            while True:
-                handle_line(line_queue.get_nowait())
-        except queue.Empty:
+            if name.endswith('.mp4'):
+                os.utime(path, None)
+            elif os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
             pass
-    else:
-        time.sleep(1)
+
+
+def handle_line(tuner, generation, line):
+    if generation != tuner.generation:
+        return  # stderr from a previous pipeline of this tuner
+    print(f"[{tuner.name}] {line.rstrip()}")
+    if "Non-monotonic DTS" in line and time.time() - tuner.started > DTS_GRACE_PERIOD:
+        now = time.time()
+        tuner.dts_times.append(now)
+        while tuner.dts_times and now - tuner.dts_times[0] > DTS_WINDOW:
+            tuner.dts_times.popleft()
+        if len(tuner.dts_times) >= DTS_MAX_COUNT:
+            print(f"[{tuner.name}] {len(tuner.dts_times)} Non-monotonic DTS warnings in {DTS_WINDOW}s, restarting")
+            tuner.request_restart()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "tv.py/1.0"
+
+    def log_message(self, fmt, *args):
+        try:
+            print(f"{self.address_string()} {fmt % args}", flush=True)
+        except Exception:
+            pass
+
+    # -- helpers ---------------------------------------------------------
+    def send_common(self, status, content_type, length=None, cache='no-store', extra=()):
+        self.send_response(status)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        if content_type is not None:
+            self.send_header('Content-Type', content_type)
+        self.send_header('Cache-Control', cache)
+        if length is not None:
+            self.send_header('Content-Length', str(length))
+        for name, value in extra:
+            self.send_header(name, value)
+        self.end_headers()
+
+    def send_json(self, status, obj):
+        body = json.dumps(obj).encode()
+        self.send_common(status, 'application/json', len(body))
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def send_file(self, path, content_type):
+        # Static-file serving with the same headers nginx.conf gives the
+        # HLS/DASH locations: CORS *, Cache-Control no-cache, the MIME types
+        # in `types {}`, gzip for m3u8/mpd (gzip_types), plus nginx's usual
+        # static validators/range support (ETag, Last-Modified, Accept-Ranges).
+        try:
+            st = os.stat(path)
+        except OSError:
+            self.send_json(404, {'error': 'not found'})
+            return
+        size = st.st_size
+        etag = f'W/"{st.st_mtime_ns:x}-{size:x}"'
+        last_modified = formatdate(st.st_mtime, usegmt=True)
+        validators = [('ETag', etag), ('Last-Modified', last_modified)]
+
+        # Conditional requests (If-None-Match wins over If-Modified-Since).
+        inm = self.headers.get('If-None-Match')
+        if inm is not None:
+            candidates = [c.strip() for c in inm.split(',')]
+            if '*' in candidates or etag in candidates:
+                self.send_common(304, None, None, cache='no-cache', extra=validators)
+                return
+        else:
+            ims = self.headers.get('If-Modified-Since')
+            if ims:
+                try:
+                    if parsedate_to_datetime(ims).timestamp() >= int(st.st_mtime):
+                        self.send_common(304, None, None, cache='no-cache', extra=validators)
+                        return
+                except (TypeError, ValueError, OverflowError):
+                    pass
+
+        range_value = (self.headers.get('Range') or '').strip()
+
+        # gzip for manifests only, as in nginx.conf gzip_types. (Ranges are
+        # served uncompressed; players don't range on manifests anyway.)
+        accept_encoding = [t.split(';')[0].strip().lower()
+                             for t in (self.headers.get('Accept-Encoding') or '').split(',')]
+        gzippable = content_type in ('application/vnd.apple.mpegurl', 'application/dash+xml')
+        if gzippable and 'gzip' in accept_encoding and not range_value:
+            try:
+                with open(path, 'rb') as f:
+                    body = gzip.compress(f.read())
+            except OSError:
+                self.send_json(404, {'error': 'not found'})
+                return
+            self.send_common(200, content_type, len(body), cache='no-cache',
+                             extra=[('Content-Encoding', 'gzip'), ('Vary', 'Accept-Encoding')] + validators)
+            if self.command != 'HEAD':
+                try:
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
+
+        # Single-range support (206/416), as nginx's static module provides.
+        start, end, status = 0, size - 1, 200
+        rng = re.fullmatch(r'bytes=(\d*)-(\d*)', range_value) if range_value else None
+        if rng and ',' not in range_value:
+            first, last = rng.groups()
+            if first == '' and last == '':
+                pass  # meaningless range: ignore it, serve the whole file
+            elif first == '':
+                suffix = int(last)
+                start = max(size - suffix, 0)
+            else:
+                start = int(first)
+                end = size - 1 if last == '' else min(int(last), size - 1)
+            if not (first == '' and last == ''):
+                if size == 0 or start > end or start >= size:
+                    self.send_common(416, content_type, 0, cache='no-cache',
+                                     extra=[('Content-Range', f'bytes */{size}'),
+                                            ('Accept-Ranges', 'bytes')] + validators)
+                    return
+                status = 206
+
+        length = end - start + 1 if size else 0
+        extra = [('Accept-Ranges', 'bytes')] + validators
+        if status == 206:
+            extra.append(('Content-Range', f'bytes {start}-{end}/{size}'))
+        self.send_common(status, content_type, length, cache='no-cache', extra=extra)
+        if self.command == 'HEAD':
+            return
+        try:
+            with open(path, 'rb') as f:
+                f.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = f.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    # -- routes ----------------------------------------------------------
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
+        self.send_header('Content-Length', '0')
+        self.end_headers()
+
+    def do_GET(self):
+        self.route()
+
+    def do_HEAD(self):
+        self.route()
+
+    def route(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+
+        if path in ('/', '/index.html'):
+            self.send_file(INDEX_FILE, 'text/html; charset=utf-8')
+        elif path in ('/api/state', '/api/channels'):
+            self.send_json(200, get_state())
+        elif path == '/api/channel':
+            # GET alias: /api/channel?adapter=1&channel=KOMO
+            qs = parse_qs(parsed.query)
+            self.set_channel(qs.get('adapter', [''])[0], qs.get('channel', [''])[0])
+        else:
+            name = os.path.basename(path)
+            # Encoded MPEG-TS stream for a managed adapter: /0, /0.ts, /1, /1.ts, ...
+            stem = name[:-3] if name.endswith('.ts') else name
+            if stem.isdigit() and stem in tuners and path == f'/{name}':
+                stream_fanout(self, tuners[stem].ts_fanout)
+                return
+            # HLS/DASH manifests and segments written by ffmpeg, per adapter:
+            # 0.m3u8, 0.mpd, 0_init.mp4, 0_chunk_...mp4, 1.m3u8, ...
+            for adapter in tuners:
+                if name in (adapter + '.m3u8', adapter + '.mpd') or name.startswith(adapter + '_'):
+                    content_type = mimetypes.guess_type(name)[0] or 'application/octet-stream'
+                    self.send_file(os.path.join(basepath, name), content_type)
+                    return
+            self.send_json(404, {'error': 'not found'})
+
+    def set_channel(self, adapter_name, channel_name):
+        error = request_channel(adapter_name, channel_name)
+        if error is None:
+            self.send_json(200, get_state())
+        else:
+            self.send_json(400, {'error': error})
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        if parsed.path != '/api/channel':
+            self.send_json(404, {'error': 'not found'})
+            return
+        try:
+            length = min(int(self.headers.get('Content-Length') or 0), 65536)
+        except ValueError:
+            length = 0
+        body = self.rfile.read(length).decode('utf-8', 'replace') if length else ''
+        adapter_name = ''
+        channel_name = ''
+        if 'application/json' in (self.headers.get('Content-Type') or ''):
+            try:
+                data = json.loads(body)
+                adapter_name = str(data.get('adapter', ''))
+                channel_name = str(data.get('channel', ''))
+            except (ValueError, AttributeError):
+                self.send_json(400, {'error': 'invalid JSON body'})
+                return
+        else:
+            qs = parse_qs(body)
+            adapter_name = qs.get('adapter', [''])[0]
+            channel_name = qs.get('channel', [''])[0]
+        self.set_channel(adapter_name, channel_name)
+
+
+def start_server(port, handler_class, label):
+    server = ThreadingHTTPServer(('0.0.0.0', port), handler_class)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print(f"Serving {label} on http://0.0.0.0:{port}/")
+    return server
+
+
+def start_web_server():
+    port = int(os.environ.get('TV_PORT', 80))
+    streams = ', '.join('/' + a for a in ADAPTERS)
+    return start_server(port, Handler, f"web UI and {streams} streams (adapters {', '.join(ADAPTERS)})")
+
+
+def start_stream_servers():
+    # Dedicated raw/encoded-TS listeners, as broadcast.js used to provide:
+    # raw MPEG-2 TS on 8080+adapter, encoded MPEG-TS on 8180+adapter.
+    for tuner in tuners.values():
+        start_server(tuner.raw_port, make_stream_handler(tuner.raw_fanout),
+                     f"adapter {tuner.adapter} raw MPEG-TS")
+        start_server(tuner.ts_port, make_stream_handler(tuner.ts_fanout),
+                     f"adapter {tuner.adapter} MPEG-TS")
+
+
+web_server = start_web_server()
+start_stream_servers()
+for tuner in tuners.values():
+    launch(tuner)
+
+last_cleanup = 0
+while True:
+    # Drain ffmpeg stderr (with a short wait so the checks below stay responsive).
+    try:
+        tuner, generation, line = line_queue.get(timeout=0.5)
+        handle_line(tuner, generation, line)
+        while True:
+            tuner, generation, line = line_queue.get_nowait()
+            handle_line(tuner, generation, line)
+    except queue.Empty:
+        pass
+
+    for tuner in tuners.values():
+        with state_lock:
+            if tuner.desired != tuner.current:
+                tuner.current = tuner.desired
+                tuner.request_restart()
+
+        # If any stage of this tuner's pipeline has exited, the stream is
+        # broken; restart that pipeline only (the other adapter and the
+        # web UI stay up, and the selected channel is kept).
+        if tuner.procs and any(p.poll() is not None for p in tuner.procs):
+            tuner.request_restart()
+
+        if tuner.restart_requested.is_set() and time.time() >= tuner.restart_not_before:
+            tuner.restart_requested.clear()
+            tuner.restart_not_before = 0.0
+            stop_pipeline(tuner)
+            launch(tuner)
+
+    now = time.time()
+    if now - last_cleanup > 30:
+        last_cleanup = now
+        cleanup_old_files()

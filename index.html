@@ -77,6 +77,13 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
 .card-foot button:hover { border-color: var(--accent); }
 .notice { margin-top: 20px; padding: 13px 16px; border: 1px solid var(--border); border-radius: 12px; color: var(--muted); background: rgba(17,23,34,.7); font-size: 12px; }
 .notice strong { color: var(--text); }
+[hidden] { display: none !important; }
+.channel-bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 12px 16px; border: 1px solid var(--border); border-radius: 12px; background: rgba(17,23,34,.7); font-size: 13px; }
+.channel-bar label { font-weight: 700; }
+.channel-bar select { max-width: 100%; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: #192333; color: var(--text); font: inherit; cursor: pointer; }
+.channel-bar select:disabled { opacity: .55; cursor: default; }
+.channel-bar span { color: var(--muted); }
+.channel-bar span.error { color: var(--danger); }
 @media (max-width: 1100px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 640px) {
   .page { padding: 22px 12px 32px; }
@@ -110,53 +117,63 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     </div>
 
     <div class="grid">
-      <div class="channel-label">Channel 1</div>
+      <div class="channel-label" id="channelLabel0">Adapter 0</div>
+
+      <div class="channel-bar">
+        <label for="channelSelect0">Channel</label>
+        <select data-channel-select="0" id="channelSelect0" disabled><option>Loading channels…</option></select>
+        <span id="channelStatus0">Contacting server…</span>
+      </div>
 
       <article class="card" data-player="mpegts">
         <div class="card-head"><div class="card-title"><span class="index">01</span><div><h3>mpegts.js</h3><div class="protocol">MPEG-TS · Live</div></div></div><span class="status" id="status1">Starting</span></div>
-        <div class="screen"><video id="video1" controls playsinline muted preload="none" aria-label="mpegts.js live stream, channel 1"></video></div>
+        <div class="screen"><video id="video1" controls playsinline muted preload="none" aria-label="mpegts.js live stream"></video></div>
         <div class="codecs" id="codecs1"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
         <div class="card-foot"><span id="detail1">Connecting to MPEG-TS source</span><button type="button" data-retry="1">Retry</button></div>
       </article>
 
       <article class="card" data-player="hls">
         <div class="card-head"><div class="card-title"><span class="index">02</span><div><h3>hls.js</h3><div class="protocol">HLS · M3U8</div></div></div><span class="status" id="status2">Starting</span></div>
-        <div class="screen"><video id="video2" controls playsinline muted preload="none" aria-label="hls.js live stream, channel 1"></video></div>
+        <div class="screen"><video id="video2" controls playsinline muted preload="none" aria-label="hls.js live stream"></video></div>
         <div class="codecs" id="codecs2"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
         <div class="card-foot"><span id="detail2">Loading HLS manifest</span><button type="button" data-retry="2">Retry</button></div>
       </article>
 
       <article class="card" data-player="dash">
         <div class="card-head"><div class="card-title"><span class="index">03</span><div><h3>dash.js</h3><div class="protocol">MPEG-DASH · MPD</div></div></div><span class="status" id="status3">Starting</span></div>
-        <div class="screen"><video id="video3" controls playsinline muted preload="none" aria-label="dash.js live stream, channel 1"></video></div>
+        <div class="screen"><video id="video3" controls playsinline muted preload="none" aria-label="dash.js live stream"></video></div>
         <div class="codecs" id="codecs3"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
         <div class="card-foot"><span id="detail3">Loading DASH manifest</span><button type="button" data-retry="3">Retry</button></div>
       </article>
 
+      <div class="channel-label" id="channelLabel1">Adapter 1</div>
 
-      <div class="channel-label">Channel 2</div>
+      <div class="channel-bar">
+        <label for="channelSelect1">Channel</label>
+        <select data-channel-select="1" id="channelSelect1" disabled><option>Loading channels…</option></select>
+        <span id="channelStatus1">Contacting server…</span>
+      </div>
 
       <article class="card" data-player="mpegts">
-        <div class="card-head"><div class="card-title"><span class="index">04</span><div><h3>mpegts.js</h3><div class="protocol">MPEG-TS · Live</div></div></div><span class="status" id="status5">Starting</span></div>
-        <div class="screen"><video id="video5" controls playsinline muted preload="none" aria-label="mpegts.js live stream, channel 2"></video></div>
-        <div class="codecs" id="codecs5"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
-        <div class="card-foot"><span id="detail5">Connecting to MPEG-TS source</span><button type="button" data-retry="5">Retry</button></div>
+        <div class="card-head"><div class="card-title"><span class="index">04</span><div><h3>mpegts.js</h3><div class="protocol">MPEG-TS · Live</div></div></div><span class="status" id="status4">Starting</span></div>
+        <div class="screen"><video id="video4" controls playsinline muted preload="none" aria-label="mpegts.js live stream, adapter 1"></video></div>
+        <div class="codecs" id="codecs4"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
+        <div class="card-foot"><span id="detail4">Connecting to MPEG-TS source</span><button type="button" data-retry="4">Retry</button></div>
       </article>
 
       <article class="card" data-player="hls">
-        <div class="card-head"><div class="card-title"><span class="index">05</span><div><h3>hls.js</h3><div class="protocol">HLS · M3U8</div></div></div><span class="status" id="status6">Starting</span></div>
-        <div class="screen"><video id="video6" controls playsinline muted preload="none" aria-label="hls.js live stream, channel 2"></video></div>
-        <div class="codecs" id="codecs6"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
-        <div class="card-foot"><span id="detail6">Loading HLS manifest</span><button type="button" data-retry="6">Retry</button></div>
+        <div class="card-head"><div class="card-title"><span class="index">05</span><div><h3>hls.js</h3><div class="protocol">HLS · M3U8</div></div></div><span class="status" id="status5">Starting</span></div>
+        <div class="screen"><video id="video5" controls playsinline muted preload="none" aria-label="hls.js live stream, adapter 1"></video></div>
+        <div class="codecs" id="codecs5"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
+        <div class="card-foot"><span id="detail5">Loading HLS manifest</span><button type="button" data-retry="5">Retry</button></div>
       </article>
 
       <article class="card" data-player="dash">
-        <div class="card-head"><div class="card-title"><span class="index">06</span><div><h3>dash.js</h3><div class="protocol">MPEG-DASH · MPD</div></div></div><span class="status" id="status7">Starting</span></div>
-        <div class="screen"><video id="video7" controls playsinline muted preload="none" aria-label="dash.js live stream, channel 2"></video></div>
-        <div class="codecs" id="codecs7"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
-        <div class="card-foot"><span id="detail7">Loading DASH manifest</span><button type="button" data-retry="7">Retry</button></div>
+        <div class="card-head"><div class="card-title"><span class="index">06</span><div><h3>dash.js</h3><div class="protocol">MPEG-DASH · MPD</div></div></div><span class="status" id="status6">Starting</span></div>
+        <div class="screen"><video id="video6" controls playsinline muted preload="none" aria-label="dash.js live stream, adapter 1"></video></div>
+        <div class="codecs" id="codecs6"><div class="codec-row"><span class="codec-label">Video</span><span class="codec-value pending" data-kind="video">Waiting for stream info</span></div><div class="codec-row"><span class="codec-label">Audio</span><span class="codec-value pending" data-kind="audio">Waiting for stream info</span></div></div>
+        <div class="card-foot"><span id="detail6">Loading DASH manifest</span><button type="button" data-retry="6">Retry</button></div>
       </article>
-
     </div>
   </section>
 
@@ -170,18 +187,101 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
 (() => {
   "use strict";
 
-  const CHANNELS = {
-    1: {
-      mpegts: "https://mpegts2.howardchung.net",
-      hls: "https://nginx.howardchung.net/king-hd.m3u8",
-      dash: "https://nginx.howardchung.net/king-hd.mpd"
-    },
-    2: {
-      mpegts: "https://mpegts1.howardchung.net",
-      hls: "https://nginx.howardchung.net/komo.m3u8",
-      dash: "https://nginx.howardchung.net/komo.mpd"
+  // This page is served by tv.py, which runs every managed adapter in one
+  // process. Each adapter's streams are named after it and served by the
+  // same server, e.g. adapter 0 at /0.ts, /0.m3u8, /0.mpd and adapter 1 at
+  // /1.*. Which adapters are managed (and their current channels) is
+  // confirmed by /api/state; the defaults below only cover opening this
+  // file without the server.
+  const STREAMS = ["0", "1"];
+  const currentChannels = { "0": "", "1": "" };
+  const GROUP_IDS = { "0": [1, 2, 3], "1": [4, 5, 6] };
+
+  const streamUrls = (stream) => ({
+    mpegts: "/" + stream + ".ts",
+    hls: "/" + stream + ".m3u8",
+    dash: "/" + stream + ".mpd"
+  });
+
+  function setChannelStatus(adapter, text, isError) {
+    const node = el("channelStatus" + adapter);
+    if (!node) return;
+    node.textContent = text;
+    node.classList.toggle("error", !!isError);
+  }
+
+  function renderAdapterControls(entry, channels) {
+    const adapter = String(entry.adapter);
+    const shown = entry.desired || entry.channel || "";
+    const label = el("channelLabel" + adapter);
+    if (label) {
+      label.textContent = "Adapter " + adapter + (shown ? " — " + shown : "");
     }
-  };
+    const select = el("channelSelect" + adapter);
+    if (select && Array.isArray(channels)) {
+      select.textContent = "";
+      channels.forEach((name) => {
+        const option = document.createElement("option");
+        option.value = name;
+        option.textContent = name;
+        select.appendChild(option);
+      });
+      if (shown && channels.includes(shown)) select.value = shown;
+      select.disabled = !channels.length;
+    }
+    if (shown) {
+      setChannelStatus(adapter, "Streaming " + shown + " on /" + adapter, false);
+    } else {
+      setChannelStatus(adapter, "No channel selected on this adapter", false);
+    }
+  }
+
+  function renderChannelControls(state) {
+    (state.adapters || []).forEach((entry) => renderAdapterControls(entry, state.channels));
+  }
+
+  async function loadServerState() {
+    try {
+      const res = await fetch("/api/state", { cache: "no-store" });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      const state = await res.json();
+      (state.adapters || []).forEach((entry) => {
+        currentChannels[String(entry.stream)] = entry.channel || entry.desired || "";
+      });
+      renderChannelControls(state);
+      return state;
+    } catch (error) {
+      console.warn("Could not load server state:", error);
+      STREAMS.forEach((stream) => setChannelStatus(stream, "Server state unavailable — using stream /" + stream, true));
+      return null;
+    }
+  }
+
+  async function changeChannel(adapter, name) {
+    adapter = String(adapter);
+    if (!name || name === currentChannels[adapter]) return;
+    setChannelStatus(adapter, "Switching to " + name + "…", false);
+    try {
+      const res = await fetch("/api/channel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ adapter: adapter, channel: name })
+      });
+      const state = await res.json().catch(() => null);
+      if (!res.ok) throw new Error((state && state.error) || ("HTTP " + res.status));
+      currentChannels[adapter] = name;
+      if (state) renderChannelControls(state);
+      setChannelStatus(adapter, "Switching to " + name + "…", false);
+      // The stream URLs don't change, but tv.py restarts that adapter's
+      // pipeline; reconnect its players once it has had a moment to do so.
+      setTimeout(() => (GROUP_IDS[adapter] || []).forEach((id) => { if (initializers[id]) initializers[id](); }), 1500);
+    } catch (error) {
+      console.error("Channel change failed:", error);
+      setChannelStatus(adapter, "Channel change failed: " + error.message, true);
+      const select = el("channelSelect" + adapter);
+      if (select && currentChannels[adapter]) select.value = currentChannels[adapter];
+    }
+  }
 
   const resources = {};
   const el = (id) => document.getElementById(id);
@@ -338,7 +438,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     });
   }
 
-  function initMpegts(id, channel) {
+  function initMpegts(id, stream) {
     const video = el("video" + id);
     clearPlayer(id);
     if (!window.mpegts || !mpegts.isSupported()) {
@@ -347,7 +447,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     }
     try {
       const player = mpegts.createPlayer({
-        type: "mpegts", isLive: true, url: CHANNELS[channel].mpegts,
+        type: "mpegts", isLive: true, url: streamUrls(stream).mpegts,
         enableStashBuffer: true,
         stashInitialSize: 128
       });
@@ -373,9 +473,9 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     }
   }
 
-  function initHls(id, channel) {
+  function initHls(id, stream) {
     const video = el("video" + id);
-    const url = CHANNELS[channel].hls;
+    const url = streamUrls(stream).hls;
     clearPlayer(id);
     if (!window.Hls) {
       setStatus(id, "Error", "hls.js library failed to load");
@@ -417,7 +517,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     }
   }
 
-  function initDash(id, channel) {
+  function initDash(id, stream) {
     const video = el("video" + id);
     clearPlayer(id);
     if (!window.dashjs || !dashjs.MediaPlayer) {
@@ -427,7 +527,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     try {
       const player = dashjs.MediaPlayer().create();
       resources[id] = { kind: "dash", player };
-      player.initialize(video, CHANNELS[channel].dash, false);
+      player.initialize(video, streamUrls(stream).dash, false);
       player.on(dashjs.MediaPlayer.events.ERROR, (event) => {
         console.error("dash.js error:", event);
         setStatus(id, "Error", "DASH playback error — see console");
@@ -466,14 +566,14 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     }
   }
 
-  // Player id -> initializer + channel
+  // Player id -> initializer (ids 1-3: adapter 0, ids 4-6: adapter 1)
   const initializers = {
-    1: () => initMpegts(1, 1),
-    2: () => initHls(2, 1),
-    3: () => initDash(3, 1),
-    5: () => initMpegts(5, 2),
-    6: () => initHls(6, 2),
-    7: () => initDash(7, 2),
+    1: () => initMpegts(1, "0"),
+    2: () => initHls(2, "0"),
+    3: () => initDash(3, "0"),
+    4: () => initMpegts(4, "1"),
+    5: () => initHls(5, "1"),
+    6: () => initDash(6, "1"),
   };
 
   document.querySelectorAll("[data-retry]").forEach((button) => {
@@ -483,8 +583,31 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     });
   });
 
+  document.querySelectorAll("[data-channel-select]").forEach((select) => {
+    select.addEventListener("change", () => changeChannel(select.dataset.channelSelect, select.value));
+  });
+
   Object.keys(initializers).forEach((id) => reportVideoEvents(el("video" + id), id));
-  Object.values(initializers).forEach((init) => init());
+  // Learn which adapters are managed and their channels, hide the rest,
+  // then start the managed adapters' players.
+  loadServerState().then((state) => {
+    const managed = state && Array.isArray(state.adapters)
+      ? state.adapters.map((entry) => String(entry.stream))
+      : STREAMS;
+    STREAMS.forEach((stream) => {
+      if (managed.includes(stream)) return;
+      const nodes = [
+        el("channelLabel" + stream),
+        el("channelSelect" + stream) && el("channelSelect" + stream).closest(".channel-bar"),
+        ...(GROUP_IDS[stream] || []).map((id) => {
+          const video = el("video" + id);
+          return video && video.closest(".card");
+        })
+      ];
+      nodes.filter(Boolean).forEach((node) => { node.hidden = true; });
+    });
+    managed.forEach((stream) => (GROUP_IDS[stream] || []).forEach((id) => { if (initializers[id]) initializers[id](); }));
+  });
 })();
 </script>
 </body>
