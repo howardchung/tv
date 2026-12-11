@@ -348,6 +348,10 @@ class Tuner:
         self.ffmpeg_proc = None
         self.raw_fanout = Fanout()
         self.ts_fanout = Fanout()
+        # Generation token (pipeline start epoch-ms) embedded in segment
+        # filenames; unique per launch, so segment URLs are never reused
+        # and the segments are safe to cache immutably.
+        self.gen_token = ''
         self.started = time.time()
         self.generation = 0  # bumped on stop so stale stderr lines are dropped
         self.dts_times = deque()
@@ -373,7 +377,8 @@ class Tuner:
 
     def to_json(self):
         return {'adapter': int(self.adapter), 'stream': self.name,
-                'channel': self.current, 'desired': self.desired}
+                'channel': self.current, 'desired': self.desired,
+                'generation': self.gen_token}
 
 
 tuners = {a: Tuner(a) for a in ADAPTERS}
@@ -444,8 +449,13 @@ def launch(tuner):
         return
 
     # ffmpeg output files are named after the adapter, not the channel,
-    # so the URLs (0.m3u8, 1.mpd, ...) stay stable when the channel changes.
+    # so the manifest URLs (0.m3u8, 1.mpd, ...) stay stable when the channel
+    # changes. Segment/init filenames additionally carry this launch's
+    # generation token, so a segment URL's content never changes and the
+    # segments can be cached immutably (see Handler.send_file).
     name = tuner.name
+    tuner.gen_token = str(int(time.time() * 1000))
+    gen = tuner.gen_token
 
     #-vf scale=-1:720
     encode1 = '-c:v copy'
@@ -462,8 +472,8 @@ def launch(tuner):
     # One encode, three outputs via the tee muxer. Per-output options go in [brackets]
     # joined by ':', outputs are joined by '|'. `name` is the numeric adapter id,
     # so it can't contain any tee-special characters (: , | [ ] \).
-    tee_hls = f'[f=hls:hls_time=6:hls_list_size=4800:hls_flags=delete_segments+append_list:hls_segment_type=fmp4:hls_fmp4_init_filename={name}_init.mp4]{outname_hls}'
-    tee_dash = f'[f=dash:seg_duration=6:window_size=100:extra_window_size=1:init_seg_name={name}_init_$RepresentationID$.mp4:media_seg_name={name}_chunk_$RepresentationID$-$Number$.$ext$]{outname_dash}'
+    tee_hls = f'[f=hls:hls_time=6:hls_list_size=4800:hls_flags=delete_segments+append_list:hls_segment_type=fmp4:hls_fmp4_init_filename={name}_{gen}_init.mp4:hls_segment_filename={basepath}{name}_{gen}_%03d.m4s]{outname_hls}'
+    tee_dash = f'[f=dash:seg_duration=6:window_size=100:extra_window_size=1:init_seg_name={name}_{gen}_init_$RepresentationID$.mp4:media_seg_name={name}_{gen}_chunk_$RepresentationID$-$Number$.$ext$]{outname_dash}'
     tee_ts = '[f=mpegts]pipe:1'  # fanned out in-process to /<adapter>.ts
     container_tee = ['-map', '0:v:0', '-map', '0:a:0', '-f', 'tee', f'{tee_hls}|{tee_dash}|{tee_ts}']
 
@@ -512,8 +522,12 @@ def launch(tuner):
 
 
 def cleanup_old_files():
-    # Keep the .mp4 init segments alive (the playlists reference them), and
-    # delete anything untouched for a day, mirroring the old shell one-liners.
+    # Keep the current pipelines' .mp4 init segments alive (the playlists
+    # reference them, and ffmpeg writes them only once), and delete
+    # anything untouched for a day, mirroring the old shell one-liners.
+    # Init segments from older generations are no longer touched, so they
+    # age out with everything else instead of accumulating forever.
+    current_inits = [(t.name, t.gen_token) for t in tuners.values() if t.gen_token]
     cutoff = time.time() - 1440 * 60
     try:
         names = os.listdir(basepath)
@@ -522,7 +536,8 @@ def cleanup_old_files():
     for name in names:
         path = os.path.join(basepath, name)
         try:
-            if name.endswith('.mp4'):
+            if any(name == f'{a}_{g}_init.mp4' or name.startswith(f'{a}_{g}_init_')
+                   for a, g in current_inits):
                 os.utime(path, None)
             elif os.path.getmtime(path) < cutoff:
                 os.remove(path)
@@ -586,20 +601,27 @@ class Handler(BaseHTTPRequestHandler):
         etag = f'W/"{st.st_mtime_ns:x}-{size:x}"'
         last_modified = formatdate(st.st_mtime, usegmt=True)
         validators = [('ETag', etag), ('Last-Modified', last_modified)]
+        # Generation-named segment/init files (<adapter>_<gen>_...) are
+        # never reused by a later pipeline, so their content is immutable
+        # and they can be cached forever. Manifests (stable names, content
+        # changes every ~6s), legacy segment names, and everything else
+        # must revalidate.
+        cache = ('public, max-age=31536000, immutable'
+                 if re.match(r'^\d+_\d+_', os.path.basename(path)) else 'no-cache')
 
         # Conditional requests (If-None-Match wins over If-Modified-Since).
         inm = self.headers.get('If-None-Match')
         if inm is not None:
             candidates = [c.strip() for c in inm.split(',')]
             if '*' in candidates or etag in candidates:
-                self.send_common(304, None, None, cache='no-cache', extra=validators)
+                self.send_common(304, None, None, cache=cache, extra=validators)
                 return
         else:
             ims = self.headers.get('If-Modified-Since')
             if ims:
                 try:
                     if parsedate_to_datetime(ims).timestamp() >= int(st.st_mtime):
-                        self.send_common(304, None, None, cache='no-cache', extra=validators)
+                        self.send_common(304, None, None, cache=cache, extra=validators)
                         return
                 except (TypeError, ValueError, OverflowError):
                     pass
@@ -618,7 +640,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 self.send_json(404, {'error': 'not found'})
                 return
-            self.send_common(200, content_type, len(body), cache='no-cache',
+            self.send_common(200, content_type, len(body), cache=cache,
                              extra=[('Content-Encoding', 'gzip'), ('Vary', 'Accept-Encoding')] + validators)
             if self.command != 'HEAD':
                 try:
@@ -642,7 +664,7 @@ class Handler(BaseHTTPRequestHandler):
                 end = size - 1 if last == '' else min(int(last), size - 1)
             if not (first == '' and last == ''):
                 if size == 0 or start > end or start >= size:
-                    self.send_common(416, content_type, 0, cache='no-cache',
+                    self.send_common(416, content_type, 0, cache=cache,
                                      extra=[('Content-Range', f'bytes */{size}'),
                                             ('Accept-Ranges', 'bytes')] + validators)
                     return
@@ -652,7 +674,7 @@ class Handler(BaseHTTPRequestHandler):
         extra = [('Accept-Ranges', 'bytes')] + validators
         if status == 206:
             extra.append(('Content-Range', f'bytes {start}-{end}/{size}'))
-        self.send_common(status, content_type, length, cache='no-cache', extra=extra)
+        self.send_common(status, content_type, length, cache=cache, extra=extra)
         if self.command == 'HEAD':
             return
         try:
