@@ -703,9 +703,13 @@ class Handler(BaseHTTPRequestHandler):
                 stream_fanout(self, tuners[stem].ts_fanout)
                 return
             # HLS/DASH manifests and segments written by ffmpeg, per adapter:
-            # 0.m3u8, 0.mpd, 0_init.mp4, 0_chunk_...mp4, 1.m3u8, ...
+            # 0.m3u8, 0.mpd, 0_init.mp4, 0_init_0.mp4, 0_chunk_0-1.m4s, ...
+            # HLS media segments use ffmpeg's default naming instead:
+            # <adapter><index>.m4s (00.m4s, 01.m4s, ..., 010.m4s for adapter 0).
             for adapter in tuners:
-                if name in (adapter + '.m3u8', adapter + '.mpd') or name.startswith(adapter + '_'):
+                if (name in (adapter + '.m3u8', adapter + '.mpd')
+                        or name.startswith(adapter + '_')
+                        or re.fullmatch(re.escape(adapter) + r'\d+\.(?:m4s|ts)', name)):
                     content_type = mimetypes.guess_type(name)[0] or 'application/octet-stream'
                     self.send_file(os.path.join(basepath, name), content_type)
                     return
