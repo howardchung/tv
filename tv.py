@@ -70,38 +70,78 @@ def load_channels(path=CHANNELS_FILE):
 CHANNEL_LIST = load_channels()
 CHANNEL_SET = set(CHANNEL_LIST)
 
+# Encoder presets selectable in the web UI: id -> (label, ffmpeg video args).
+ENCODERS = {
+    'hevc_vaapi': ('HEVC · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v hevc_vaapi -sei -a53_cc -g 30 -qp 26'),
+    'libx264': ('H.264 · libx264 (software)', '-c:v libx264 -profile:v main -preset veryfast -x264-params "keyint=30:scenecut=0" -crf 26 -g 30'),
+    'h264_vaapi': ('H.264 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v h264_vaapi -sei -a53_cc -g 30 -qp 26'),
+    'libx265': ('HEVC · libx265 (software)', '-c:v libx265 -preset veryfast -x265-params "keyint=30"'),
+    'av1_vaapi': ('AV1 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v av1_vaapi -sei -a53_cc -g 30 -qp 26'),
+    'libsvtav1': ('AV1 · SVT-AV1 (software)', '-c:v libsvtav1 -g 30 -preset 11'),  # -preset 9 for decent quality but requires a lot of CPU
+    'copy': ('Stream copy (no re-encode)', '-c:v copy'),
+}
+# Per-adapter defaults when neither env nor persisted state says otherwise.
+DEFAULT_ENCODERS = {'0': 'hevc_vaapi', '1': 'hevc_vaapi'}
 
-def load_persisted_channels(path=STATE_FILE, quiet=False):
-    """Persisted channel per adapter from the state file: {'0': name, '1': name}."""
+
+def load_persisted_state(path=STATE_FILE, quiet=False):
+    """Persisted (channels, encoders) per adapter from the state file.
+
+    Current format: {"adapters": {"0": {"channel": ..., "encoder": ...}, ...}}.
+    The previous flat format {"0": channel, ...} is still understood.
+    """
     try:
         with open(path) as f:
             data = json.load(f)
     except FileNotFoundError:
-        return {}
+        return {}, {}
     except (OSError, ValueError) as e:
         if not quiet:
             print(f"Ignoring unreadable state file {path}: {e}")
-        return {}
+        return {}, {}
     if not isinstance(data, dict):
         if not quiet:
             print(f"Ignoring malformed state file {path}: expected a JSON object")
-        return {}
-    return {str(k): v for k, v in data.items() if isinstance(v, str)}
+        return {}, {}
+    channels, encoders = {}, {}
+    adapters = data.get('adapters')
+    if isinstance(adapters, dict):
+        for key, value in adapters.items():
+            if isinstance(value, dict):
+                if isinstance(value.get('channel'), str):
+                    channels[str(key)] = value['channel']
+                if isinstance(value.get('encoder'), str):
+                    encoders[str(key)] = value['encoder']
+            elif isinstance(value, str):
+                channels[str(key)] = value
+        return channels, encoders
+    # Legacy flat format: {adapter: channel}
+    return {str(k): v for k, v in data.items() if isinstance(v, str)}, {}
 
 
-PERSISTED_CHANNELS = load_persisted_channels()
+PERSISTED_CHANNELS, PERSISTED_ENCODERS = load_persisted_state()
 _save_lock = threading.Lock()
 
 
 def save_persisted_channels():
     """Write the current selections to STATE_FILE atomically, merging with
     entries for adapters this process doesn't manage (single-adapter mode)."""
-    global _save_lock
     with _save_lock:
         with state_lock:
-            current = {a: tuners[a].desired for a in ADAPTERS}
-        data = load_persisted_channels(quiet=True)
-        data.update(current)
+            current = {a: {'channel': tuners[a].desired,
+                           'encoder': tuners[a].desired_encoder} for a in ADAPTERS}
+        old_channels, old_encoders = load_persisted_state(quiet=True)
+        adapters = {}
+        for a in set(old_channels) | set(old_encoders) | set(current):
+            entry = {}
+            if a in old_channels:
+                entry['channel'] = old_channels[a]
+            if a in old_encoders:
+                entry['encoder'] = old_encoders[a]
+            adapters[a] = entry
+        for a, entry in current.items():
+            adapters[a].update(entry)
+        data = {'adapters': adapters}
         tmp = f"{STATE_FILE}.tmp{os.getpid()}"
         try:
             with open(tmp, 'w') as f:
@@ -111,7 +151,7 @@ def save_persisted_channels():
                 os.fsync(f.fileno())
             os.replace(tmp, STATE_FILE)
         except OSError as e:
-            print(f"WARNING: could not persist channel selection to {STATE_FILE}: {e}", flush=True)
+            print(f"WARNING: could not persist configuration to {STATE_FILE}: {e}", flush=True)
             try:
                 os.remove(tmp)
             except OSError:
@@ -140,6 +180,30 @@ def initial_channel_for(adapter):
     if persisted:
         print(f"Ignoring unknown persisted channel {persisted!r} for adapter {adapter}")
     return CHANNEL_LIST[0] if CHANNEL_LIST else ''
+
+
+def initial_encoder_for(adapter):
+    """Initial encoder, in precedence order:
+    1. explicit $TV_ENCODER_<adapter> (or $TV_ENCODER in single-adapter mode)
+    2. the persisted selection from STATE_FILE
+    3. the per-adapter default (DEFAULT_ENCODERS)
+    """
+    explicit = os.environ.get(f'TV_ENCODER_{adapter}', '')
+    if not explicit and len(ADAPTERS) == 1:
+        explicit = os.environ.get('TV_ENCODER', '')
+    persisted = PERSISTED_ENCODERS.get(adapter, '')
+    if explicit in ENCODERS:
+        if persisted in ENCODERS and persisted != explicit:
+            print(f"Adapter {adapter}: initial encoder {explicit!r} overrides persisted {persisted!r}")
+        return explicit
+    if explicit:
+        print(f"Ignoring unknown initial encoder {explicit!r} for adapter {adapter}")
+    if persisted in ENCODERS:
+        print(f"Adapter {adapter}: restored persisted encoder {persisted!r}")
+        return persisted
+    if persisted:
+        print(f"Ignoring unknown persisted encoder {persisted!r} for adapter {adapter}")
+    return DEFAULT_ENCODERS.get(adapter, 'hevc_vaapi')
 
 
 # Only restart on "Non-monotonic DTS" after this many seconds of uptime,
@@ -357,6 +421,8 @@ class Tuner:
         self.dts_times = deque()
         self.current = initial_channel_for(adapter)
         self.desired = self.current
+        self.encoder = initial_encoder_for(adapter)
+        self.desired_encoder = self.encoder
         self.restart_requested = threading.Event()
         self.restart_not_before = 0.0
 
@@ -378,6 +444,7 @@ class Tuner:
     def to_json(self):
         return {'adapter': int(self.adapter), 'stream': self.name,
                 'channel': self.current, 'desired': self.desired,
+                'encoder': self.encoder, 'desiredEncoder': self.desired_encoder,
                 'generation': self.gen_token}
 
 
@@ -387,7 +454,8 @@ tuners = {a: Tuner(a) for a in ADAPTERS}
 def get_state():
     with state_lock:
         adapters = [tuners[a].to_json() for a in ADAPTERS]
-    return {'adapters': adapters, 'channels': CHANNEL_LIST}
+    return {'adapters': adapters, 'channels': CHANNEL_LIST,
+            'encoders': [{'id': k, 'label': v[0]} for k, v in ENCODERS.items()]}
 
 
 def resolve_tuner(adapter_name):
@@ -399,16 +467,30 @@ def resolve_tuner(adapter_name):
     return tuners.get(str(adapter_name))
 
 
-def request_channel(adapter_name, channel_name):
-    """Record a channel change from the web UI. Returns an error string, or None."""
+def request_config(adapter_name, channel_name=None, encoder_name=None):
+    """Record a channel and/or encoder change from the web UI.
+
+    Returns an error string, or None on success. Either field may be
+    omitted (None/empty) to leave it unchanged.
+    """
     tuner = resolve_tuner(adapter_name)
     if tuner is None:
         return f'unknown or missing adapter {adapter_name!r}'
-    if channel_name not in CHANNEL_SET:
+    channel_name = channel_name or None
+    encoder_name = encoder_name or None
+    if channel_name is not None and channel_name not in CHANNEL_SET:
         return f'unknown channel {channel_name!r}'
+    if encoder_name is not None and encoder_name not in ENCODERS:
+        return f'unknown encoder {encoder_name!r}'
+    if channel_name is None and encoder_name is None:
+        return 'nothing to change: supply channel and/or encoder'
     with state_lock:
-        tuner.desired = channel_name
-    print(f"Channel change requested: adapter {tuner.adapter}, channel {channel_name!r}")
+        if channel_name is not None:
+            tuner.desired = channel_name
+        if encoder_name is not None:
+            tuner.desired_encoder = encoder_name
+    print(f"Configuration change requested: adapter {tuner.adapter}, "
+          f"channel {channel_name!r}, encoder {encoder_name!r}")
     save_persisted_channels()
     return None
 
@@ -457,15 +539,6 @@ def launch(tuner):
     tuner.gen_token = str(int(time.time() * 1000))
     gen = tuner.gen_token
 
-    #-vf scale=-1:720
-    encode1 = '-c:v copy'
-    encode2 = '-c:v libx264 -profile:v main -preset veryfast -x264-params "keyint=30:scenecut=0" -crf 26 -g 30'
-    encode3 = '-c:v libx265 -preset veryfast -x265-params "keyint=30"'
-    encode4 = '-c:v libsvtav1 -g 30 -preset 13' # -preset 9 for decent quality but requires a lot of CPU
-    encode5 = '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v h264_vaapi -sei -a53_cc -g 30 -qp 26'
-    encode6 = '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v hevc_vaapi -sei -a53_cc -g 30 -qp 26'
-    encode7 = '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v av1_vaapi -sei -a53_cc -g 30 -qp 26'
-
     outname_hls = basepath + name + '.m3u8'
     outname_dash = basepath + name + '.mpd'
 
@@ -477,15 +550,16 @@ def launch(tuner):
     tee_ts = '[f=mpegts]pipe:1'  # fanned out in-process to /<adapter>.ts
     container_tee = ['-map', '0:v:0', '-map', '0:a:0', '-f', 'tee', f'{tee_hls}|{tee_dash}|{tee_ts}']
 
-    encode = encode6
-    if tuner.adapter == "1":
-        encode = encode2
+    if tuner.encoder not in ENCODERS:
+        print(f"[{name}] Unknown encoder {tuner.encoder!r}, falling back to default")
+        tuner.encoder = DEFAULT_ENCODERS.get(tuner.adapter, 'hevc_vaapi')
+    encode = ENCODERS[tuner.encoder][1]
 
     # -flags +global_header (below) puts SPS/PPS in the encoder extradata. Without it the tee muxer
     # gives the DASH muxer no extradata, so the MPD says codecs="avc1" instead of e.g. "avc1.4d401f".
     # hvc1 so Safari/DASH players accept HEVC in fMP4; only valid when actually encoding HEVC
     tags = ['-tag:a', 'mp4a']
-    if 'hevc' in encode or 'x265' in encode:
+    if tuner.encoder in ('hevc_vaapi', 'libx265'):
         tags = ['-tag:v', 'hvc1', *tags]
 
     # No shell: every argument is passed as a separate argv entry, so nothing in
@@ -518,7 +592,7 @@ def launch(tuner):
     tuner.restart_not_before = 0.0
     tuner.dts_times.clear()
     threading.Thread(target=read_stderr, args=(tuner, tuner.generation, ffmpeg.stderr), daemon=True).start()
-    print(f"[{name}] Pipeline started: adapter {tuner.adapter}, channel {channel!r}, stream /{name}")
+    print(f"[{name}] Pipeline started: adapter {tuner.adapter}, channel {channel!r}, encoder {tuner.encoder!r}, stream /{name}")
 
 
 def cleanup_old_files():
@@ -714,9 +788,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ('/api/state', '/api/channels'):
             self.send_json(200, get_state())
         elif path == '/api/channel':
-            # GET alias: /api/channel?adapter=1&channel=KOMO
+            # GET alias: /api/channel?adapter=1&channel=KOMO&encoder=libx264
             qs = parse_qs(parsed.query)
-            self.set_channel(qs.get('adapter', [''])[0], qs.get('channel', [''])[0])
+            self.set_config(qs.get('adapter', [''])[0], qs.get('channel', [''])[0],
+                            qs.get('encoder', [''])[0])
         else:
             name = os.path.basename(path)
             # Encoded MPEG-TS stream for a managed adapter: /0, /0.ts, /1, /1.ts, ...
@@ -737,8 +812,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
             self.send_json(404, {'error': 'not found'})
 
-    def set_channel(self, adapter_name, channel_name):
-        error = request_channel(adapter_name, channel_name)
+    def set_config(self, adapter_name, channel_name, encoder_name):
+        error = request_config(adapter_name, channel_name, encoder_name)
         if error is None:
             self.send_json(200, get_state())
         else:
@@ -756,11 +831,13 @@ class Handler(BaseHTTPRequestHandler):
         body = self.rfile.read(length).decode('utf-8', 'replace') if length else ''
         adapter_name = ''
         channel_name = ''
+        encoder_name = ''
         if 'application/json' in (self.headers.get('Content-Type') or ''):
             try:
                 data = json.loads(body)
                 adapter_name = str(data.get('adapter', ''))
                 channel_name = str(data.get('channel', ''))
+                encoder_name = str(data.get('encoder', ''))
             except (ValueError, AttributeError):
                 self.send_json(400, {'error': 'invalid JSON body'})
                 return
@@ -768,7 +845,8 @@ class Handler(BaseHTTPRequestHandler):
             qs = parse_qs(body)
             adapter_name = qs.get('adapter', [''])[0]
             channel_name = qs.get('channel', [''])[0]
-        self.set_channel(adapter_name, channel_name)
+            encoder_name = qs.get('encoder', [''])[0]
+        self.set_config(adapter_name, channel_name, encoder_name)
 
 
 def start_server(port, handler_class, label):
@@ -814,8 +892,9 @@ while True:
 
     for tuner in tuners.values():
         with state_lock:
-            if tuner.desired != tuner.current:
+            if tuner.desired != tuner.current or tuner.desired_encoder != tuner.encoder:
                 tuner.current = tuner.desired
+                tuner.encoder = tuner.desired_encoder
                 tuner.request_restart()
 
         # If any stage of this tuner's pipeline has exited, the stream is

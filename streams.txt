@@ -1,7 +1,0 @@
-https://nginx.howardchung.net/komo.m3u8?name=abc
-https://nginx.howardchung.net/king-hd.m3u8?name=nbc
-https://nginx.howardchung.net/kiro7.m3u8?name=cbs
-https://nginx.howardchung.net/fox13.m3u8?name=fox
-https://nginx.howardchung.net/kcts-hd.m3u8?name=pbs
-https://nginx.howardchung.net/kstw-hd.m3u8?name=seattle11
-https://nginx.howardchung.net/kuns.m3u8?name=cw

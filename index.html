@@ -122,6 +122,8 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
       <div class="channel-bar">
         <label for="channelSelect0">Channel</label>
         <select data-channel-select="0" id="channelSelect0" disabled><option>Loading channels…</option></select>
+        <label for="encoderSelect0">Encoder</label>
+        <select data-encoder-select="0" id="encoderSelect0" disabled><option>Loading encoders…</option></select>
         <span id="channelStatus0">Contacting server…</span>
       </div>
 
@@ -151,6 +153,8 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
       <div class="channel-bar">
         <label for="channelSelect1">Channel</label>
         <select data-channel-select="1" id="channelSelect1" disabled><option>Loading channels…</option></select>
+        <label for="encoderSelect1">Encoder</label>
+        <select data-encoder-select="1" id="encoderSelect1" disabled><option>Loading encoders…</option></select>
         <span id="channelStatus1">Contacting server…</span>
       </div>
 
@@ -195,6 +199,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
   // file without the server.
   const STREAMS = ["0", "1"];
   const currentChannels = { "0": "", "1": "" };
+  const currentEncoders = { "0": "", "1": "" };
   const GROUP_IDS = { "0": [1, 2, 3], "1": [4, 5, 6] };
 
   const streamUrls = (stream) => ({
@@ -210,7 +215,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     node.classList.toggle("error", !!isError);
   }
 
-  function renderAdapterControls(entry, channels) {
+  function renderAdapterControls(entry, channels, encoders) {
     const adapter = String(entry.adapter);
     const shown = entry.desired || entry.channel || "";
     const label = el("channelLabel" + adapter);
@@ -229,6 +234,19 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
       if (shown && channels.includes(shown)) select.value = shown;
       select.disabled = !channels.length;
     }
+    const shownEncoder = entry.desiredEncoder || entry.encoder || "";
+    const encoderSelect = el("encoderSelect" + adapter);
+    if (encoderSelect && Array.isArray(encoders)) {
+      encoderSelect.textContent = "";
+      encoders.forEach((enc) => {
+        const option = document.createElement("option");
+        option.value = typeof enc === "string" ? enc : enc.id;
+        option.textContent = typeof enc === "string" ? enc : (enc.label || enc.id);
+        encoderSelect.appendChild(option);
+      });
+      if (shownEncoder) encoderSelect.value = shownEncoder;
+      encoderSelect.disabled = !encoders.length;
+    }
     if (shown) {
       setChannelStatus(adapter, "Streaming " + shown + " on /" + adapter, false);
     } else {
@@ -237,7 +255,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
   }
 
   function renderChannelControls(state) {
-    (state.adapters || []).forEach((entry) => renderAdapterControls(entry, state.channels));
+    (state.adapters || []).forEach((entry) => renderAdapterControls(entry, state.channels, state.encoders));
   }
 
   async function loadServerState() {
@@ -247,6 +265,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
       const state = await res.json();
       (state.adapters || []).forEach((entry) => {
         currentChannels[String(entry.stream)] = entry.channel || entry.desired || "";
+        currentEncoders[String(entry.stream)] = entry.encoder || entry.desiredEncoder || "";
       });
       renderChannelControls(state);
       return state;
@@ -257,31 +276,38 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     }
   }
 
-  async function changeChannel(adapter, name) {
+  async function applyConfigChange(adapter, patch) {
     adapter = String(adapter);
-    if (!name || name === currentChannels[adapter]) return;
-    setChannelStatus(adapter, "Switching to " + name + "…", false);
+    const kind = patch.channel !== undefined ? "channel" : "encoder";
+    const value = patch[kind];
+    const currentByKind = kind === "channel" ? currentChannels : currentEncoders;
+    if (!value || value === currentByKind[adapter]) return;
+    const switchingText = (kind === "channel" ? "Switching to " : "Switching encoder to ") + value + "…";
+    setChannelStatus(adapter, switchingText, false);
     try {
       const res = await fetch("/api/channel", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ adapter: adapter, channel: name })
+        body: JSON.stringify(Object.assign({ adapter: adapter }, patch))
       });
       const state = await res.json().catch(() => null);
       if (!res.ok) throw new Error((state && state.error) || ("HTTP " + res.status));
-      currentChannels[adapter] = name;
+      currentByKind[adapter] = value;
       if (state) renderChannelControls(state);
-      setChannelStatus(adapter, "Switching to " + name + "…", false);
+      setChannelStatus(adapter, switchingText, false);
       // The stream URLs don't change, but tv.py restarts that adapter's
       // pipeline; reconnect its players once it has had a moment to do so.
       setTimeout(() => (GROUP_IDS[adapter] || []).forEach((id) => { if (initializers[id]) initializers[id](); }), 1500);
     } catch (error) {
-      console.error("Channel change failed:", error);
-      setChannelStatus(adapter, "Channel change failed: " + error.message, true);
-      const select = el("channelSelect" + adapter);
-      if (select && currentChannels[adapter]) select.value = currentChannels[adapter];
+      console.error("Configuration change failed:", error);
+      setChannelStatus(adapter, (kind === "channel" ? "Channel" : "Encoder") + " change failed: " + error.message, true);
+      const select = el((kind === "channel" ? "channelSelect" : "encoderSelect") + adapter);
+      if (select && currentByKind[adapter]) select.value = currentByKind[adapter];
     }
   }
+
+  const changeChannel = (adapter, name) => applyConfigChange(adapter, { channel: name });
+  const changeEncoder = (adapter, encoder) => applyConfigChange(adapter, { encoder: encoder });
 
   const resources = {};
   const el = (id) => document.getElementById(id);
@@ -585,6 +611,10 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
 
   document.querySelectorAll("[data-channel-select]").forEach((select) => {
     select.addEventListener("change", () => changeChannel(select.dataset.channelSelect, select.value));
+  });
+
+  document.querySelectorAll("[data-encoder-select]").forEach((select) => {
+    select.addEventListener("change", () => changeEncoder(select.dataset.encoderSelect, select.value));
   });
 
   Object.keys(initializers).forEach((id) => reportVideoEvents(el("video" + id), id));
