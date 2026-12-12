@@ -672,6 +672,61 @@ def handle_line(tuner, generation, line):
             tuner.request_restart()
 
 
+def rewrite_hls_playlist(text, adapter):
+    """Fix up an ffmpeg HLS playlist for serving after pipeline restarts.
+
+    ffmpeg's append_list muxer already accumulates segment entries across
+    restarts (with a discontinuity between generations), but it leaves a
+    single #EXT-X-MAP at the top naming the *latest* generation's init
+    segment — so segments from earlier generations would be described by
+    the wrong init. Re-emit one MAP per generation (segments are named
+    <adapter>_<generation>_..., so generations are recoverable from the
+    URIs), preserving all other tags, durations, and media sequence.
+    """
+    header, entries, pending_tags = [], [], []
+    pending_extinf, endlist, seen_segment = None, False, False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith('#EXT-X-MAP'):
+            continue
+        if line.startswith('#EXTINF'):
+            pending_extinf = line
+        elif line.startswith('#'):
+            if line.startswith('#EXT-X-ENDLIST'):
+                endlist = True
+            elif not seen_segment:
+                header.append(line)
+            else:
+                pending_tags.append(line)
+        else:
+            entries.append({'tags': pending_tags, 'extinf': pending_extinf, 'uri': line})
+            pending_tags, pending_extinf, seen_segment = [], None, True
+    if not entries:
+        return text
+
+    groups = []
+    for entry in entries:
+        m = re.match(r'^(\d+)_(\d+)_', entry['uri'])
+        key = (m.group(1), m.group(2)) if m else (str(adapter), 'legacy')
+        if not groups or groups[-1][0] != key:
+            groups.append((key, [entry]))
+        else:
+            groups[-1][1].append(entry)
+
+    out = list(header)
+    for (entry_adapter, gen), group in groups:
+        init = f'{entry_adapter}_init.mp4' if gen == 'legacy' else f'{entry_adapter}_{gen}_init.mp4'
+        out.append(f'#EXT-X-MAP:URI="{init}"')
+        for entry in group:
+            out.extend(entry['tags'])
+            if entry['extinf']:
+                out.append(entry['extinf'])
+            out.append(entry['uri'])
+    if endlist:
+        out.append('#EXT-X-ENDLIST')
+    return '\n'.join(out) + '\n'
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "tv.py/1.0"
 
@@ -700,17 +755,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != 'HEAD':
             self.wfile.write(body)
 
-    def send_file(self, path, content_type):
+    def send_file(self, path, content_type, body=None):
         # Static-file serving with the same headers nginx.conf gives the
         # HLS/DASH locations: CORS *, Cache-Control no-cache, the MIME types
         # in `types {}`, gzip for m3u8/mpd (gzip_types), plus nginx's usual
         # static validators/range support (ETag, Last-Modified, Accept-Ranges).
+        # `body` optionally overrides the file content (rewritten playlist).
         try:
             st = os.stat(path)
         except OSError:
             self.send_json(404, {'error': 'not found'})
             return
-        size = st.st_size
+        size = len(body) if body is not None else st.st_size
         etag = f'W/"{st.st_mtime_ns:x}-{size:x}"'
         last_modified = formatdate(st.st_mtime, usegmt=True)
         validators = [('ETag', etag), ('Last-Modified', last_modified)]
@@ -748,16 +804,20 @@ class Handler(BaseHTTPRequestHandler):
         gzippable = content_type in ('application/vnd.apple.mpegurl', 'application/dash+xml')
         if gzippable and 'gzip' in accept_encoding and not range_value:
             try:
-                with open(path, 'rb') as f:
-                    body = gzip.compress(f.read())
+                if body is not None:
+                    raw = body
+                else:
+                    with open(path, 'rb') as f:
+                        raw = f.read()
+                gz = gzip.compress(raw)
             except OSError:
                 self.send_json(404, {'error': 'not found'})
                 return
-            self.send_common(200, content_type, len(body), cache=cache,
+            self.send_common(200, content_type, len(gz), cache=cache,
                              extra=[('Content-Encoding', 'gzip'), ('Vary', 'Accept-Encoding')] + validators)
             if self.command != 'HEAD':
                 try:
-                    self.wfile.write(body)
+                    self.wfile.write(gz)
                 except (BrokenPipeError, ConnectionResetError):
                     pass
             return
@@ -791,15 +851,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == 'HEAD':
             return
         try:
-            with open(path, 'rb') as f:
-                f.seek(start)
-                remaining = length
-                while remaining > 0:
-                    chunk = f.read(min(65536, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
+            if body is not None:
+                self.wfile.write(body[start:start + length])
+            else:
+                with open(path, 'rb') as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        remaining -= len(chunk)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -839,15 +902,27 @@ class Handler(BaseHTTPRequestHandler):
                 stream_fanout(self, tuners[stem].ts_fanout)
                 return
             # HLS/DASH manifests and segments written by ffmpeg, per adapter:
-            # 0.m3u8, 0.mpd, 0_init.mp4, 0_init_0.mp4, 0_chunk_0-1.m4s, ...
-            # HLS media segments use ffmpeg's default naming instead:
-            # <adapter><index>.m4s (00.m4s, 01.m4s, ..., 010.m4s for adapter 0).
+            # 0.m3u8, 0.mpd, 0_<gen>_init.mp4, 0_<gen>_chunk_0-1.m4s, ...
+            # (legacy HLS media segments <adapter><index>.m4s also served).
             for adapter in tuners:
                 if (name in (adapter + '.m3u8', adapter + '.mpd')
                         or name.startswith(adapter + '_')
                         or re.fullmatch(re.escape(adapter) + r'\d+\.(?:m4s|ts)', name)):
                     content_type = mimetypes.guess_type(name)[0] or 'application/octet-stream'
-                    self.send_file(os.path.join(basepath, name), content_type)
+                    file_path = os.path.join(basepath, name)
+                    body = None
+                    if name.endswith('.m3u8'):
+                        # Serve per-generation MAP fixups so segment history
+                        # accumulated by ffmpeg's append_list across restarts
+                        # stays playable (see rewrite_hls_playlist).
+                        try:
+                            with open(file_path, 'rb') as f:
+                                raw = f.read()
+                        except OSError:
+                            self.send_json(404, {'error': 'not found'})
+                            return
+                        body = rewrite_hls_playlist(raw.decode('utf-8', 'replace'), adapter).encode()
+                    self.send_file(file_path, content_type, body=body)
                     return
             self.send_json(404, {'error': 'not found'})
 
