@@ -72,11 +72,11 @@ CHANNEL_SET = set(CHANNEL_LIST)
 
 # Encoder presets selectable in the web UI: id -> (label, ffmpeg video args).
 ENCODERS = {
-    'hevc_vaapi': ('HEVC · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v hevc_vaapi -sei -a53_cc -g 30 -qp 26'),
-    'libx264': ('H.264 · libx264 (software)', '-c:v libx264 -profile:v main -preset veryfast -x264-params "keyint=30:scenecut=0" -crf 26 -g 30'),
-    'h264_vaapi': ('H.264 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v h264_vaapi -sei -a53_cc -g 30 -qp 26'),
-    'libx265': ('HEVC · libx265 (software)', '-c:v libx265 -preset veryfast -x265-params "keyint=30"'),
-    'av1_vaapi': ('AV1 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v av1_vaapi -sei -a53_cc -g 30 -qp 26'),
+    'hevc_vaapi': ('HEVC · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v hevc_vaapi -sei -a53_cc -g 30 -qp 23'),
+    'libx264': ('H.264 · libx264 (software)', '-c:v libx264 -profile:v main -preset veryfast -x264-params "keyint=30:scenecut=0" -crf 23 -g 30'),
+    'h264_vaapi': ('H.264 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v h264_vaapi -sei -a53_cc -g 30 -qp 23'),
+    'libx265': ('HEVC · libx265 (software)', '-c:v libx265 -preset veryfast -x265-params "keyint=30" -crf 30'),
+    'av1_vaapi': ('AV1 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v av1_vaapi -sei -a53_cc -g 30 -qp 23'),
     'libsvtav1': ('AV1 · SVT-AV1 (software)', '-c:v libsvtav1 -g 30 -preset 11'),  # -preset 9 for decent quality but requires a lot of CPU
     'copy': ('Stream copy (no re-encode)', '-c:v copy'),
 }
