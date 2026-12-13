@@ -78,6 +78,9 @@ ENCODERS = {
     'libx265': ('HEVC · libx265 (software)', '-c:v libx265 -preset veryfast -x265-params "keyint=30" -crf 30'),
     'av1_vaapi': ('AV1 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v av1_vaapi -sei -a53_cc -g 30 -qp 23'),
     'libsvtav1': ('AV1 · SVT-AV1 (software)', '-c:v libsvtav1 -g 30 -preset 11'),  # -preset 9 for decent quality but requires a lot of CPU
+    'h264_nvenc': ('H.264 · NVENC (hardware)', '-c:v h264_nvenc -preset p4 -tune hq -cq 23 -g 30'),
+    'hevc_nvenc': ('HEVC · NVENC (hardware)', '-c:v hevc_nvenc -preset p4 -tune hq -cq 23 -g 30'),
+    'av1_nvenc': ('AV1 · NVENC (hardware)', '-c:v av1_nvenc -preset p4 -tune hq -cq 23 -g 30'),
     'copy': ('Stream copy (no re-encode)', '-c:v copy'),
 }
 # Per-adapter defaults when neither env nor persisted state says otherwise.
@@ -596,7 +599,7 @@ def launch(tuner):
     # gives the DASH muxer no extradata, so the MPD says codecs="avc1" instead of e.g. "avc1.4d401f".
     # hvc1 so Safari/DASH players accept HEVC in fMP4; only valid when actually encoding HEVC
     tags = ['-tag:a', 'mp4a']
-    if tuner.encoder in ('hevc_vaapi', 'libx265'):
+    if tuner.encoder in ('hevc_vaapi', 'libx265', 'hevc_nvenc'):
         tags = ['-tag:v', 'hvc1', *tags]
 
     # No shell: every argument is passed as a separate argv entry, so nothing in
