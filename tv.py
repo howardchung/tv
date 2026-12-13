@@ -494,8 +494,14 @@ tuners = {a: Tuner(a) for a in ADAPTERS}
 def get_state():
     with state_lock:
         adapters = [tuners[a].to_json() for a in ADAPTERS]
+    # List encoders grouped by codec (the label prefix before ' · '), then by
+    # label within each codec. 'Stream copy' has no ' · ', so its whole label
+    # is its sort group and it lands last.
+    encoders = [{'id': k, 'label': v[0]} for k, v in sorted(
+        ENCODERS.items(),
+        key=lambda item: (item[1][0].split(' · ', 1)[0].lower(), item[1][0].lower()))]
     return {'adapters': adapters, 'channels': CHANNEL_LIST,
-            'encoders': [{'id': k, 'label': v[0]} for k, v in ENCODERS.items()]}
+            'encoders': encoders}
 
 
 def resolve_tuner(adapter_name):
