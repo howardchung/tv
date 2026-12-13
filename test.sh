@@ -19,7 +19,7 @@ ffmpeg -err_detect ignore_err -i tcp://localhost:5000 -c:v libx264 -preset veryf
 ffmpeg -err_detect ignore_err -i tcp://localhost:5000 -c:v libx264 -preset veryfast -c:a aac -ac 2 -listen 1 -f mp4 -movflags frag_keyframe+empty_moov http://0.0.0.0:8080
 
 # test nvenc, vaapi, and x265
-ffmpeg -hide_banner -loglevel error -i https://broadcast2.howardchung.net -c:v hevc_nvenc -extra_sei 0 -preset p4 -tune ll -b:v 5M -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
+ffmpeg -hide_banner -loglevel error -i https://broadcast2.howardchung.net -c:v hevc_nvenc -extra_sei 0 -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
 
 ffmpeg -hide_banner -loglevel error -vaapi_device /dev/dri/renderD128 -i https://broadcast2.howardchung.net -vf 'format=nv12,hwupload' -c:v hevc_vaapi -sei -a53_cc -qp 25 -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
 
