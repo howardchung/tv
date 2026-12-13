@@ -18,3 +18,30 @@ ffmpeg -err_detect ignore_err -i tcp://localhost:5000 -c:v libx264 -preset veryf
 #serve
 ffmpeg -err_detect ignore_err -i tcp://localhost:5000 -c:v libx264 -preset veryfast -c:a aac -ac 2 -listen 1 -f mp4 -movflags frag_keyframe+empty_moov http://0.0.0.0:8080
 
+# test nvenc, vaapi, and x265
+ffmpeg -hide_banner -loglevel error -hwaccel cuda -i https://broadcast2.howardchung.net \
+  -c:v hevc_nvenc -preset p4 -tune ll -b:v 5M \
+  -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
+
+ffmpeg -hide_banner -loglevel error -vaapi_device /dev/dri/renderD128 -i https://broadcast2.howardchung.net \
+  -vf 'format=nv12,hwupload' \
+  -c:v hevc_vaapi -qp 25 \
+  -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
+
+ffmpeg -hide_banner -loglevel error -i https://broadcast2.howardchung.net \
+  -c:v libx265 -preset veryfast -tune zerolatency -crf 28 \
+  -x265-params log-level=error \
+  -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
+
+  ffmpeg -hide_banner -loglevel error -hwaccel cuda -i https://broadcast2.howardchung.net \
+  -c:v av1_nvenc -preset p4 -tune ll -b:v 5M \
+  -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
+
+  ffmpeg -hide_banner -loglevel error -vaapi_device /dev/dri/renderD128 -i https://broadcast2.howardchung.net \
+  -vf 'format=nv12,hwupload' \
+  -c:v av1_vaapi -qp 100 \
+  -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
+
+  ffmpeg -hide_banner -loglevel error -i https://broadcast2.howardchung.net \
+  -c:v libsvtav1 -preset 10 -crf 35 -g 60 \
+  -c:a copy -f mpegts - | ffplay -fflags nobuffer -flags low_delay -i -
