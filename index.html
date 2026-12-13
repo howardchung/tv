@@ -82,7 +82,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
 .channel-bar label { font-weight: 700; }
 .channel-bar select { max-width: 100%; padding: 7px 9px; border: 1px solid var(--border); border-radius: 8px; background: #192333; color: var(--text); font: inherit; cursor: pointer; }
 .channel-bar select:disabled { opacity: .55; cursor: default; }
-.channel-bar span { color: var(--muted); }
+.channel-bar span { color: var(--muted); font-variant-numeric: tabular-nums; }
 .channel-bar span.error { color: var(--danger); }
 @media (max-width: 1100px) { .grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 640px) {
@@ -91,6 +91,12 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
   .live-pill { padding: 7px 9px; font-size: 10px; }
   .grid { grid-template-columns: minmax(0, 1fr); gap: 14px; }
   .intro { align-items: flex-start; flex-direction: column; }
+  .channel-bar select { min-width: 0; }
+  /* The status line gets its own row with room for two lines, so its
+     (frequently changing) bitrate text wrapping between one and two lines
+     cannot reflow the bar -- and shove everything below it -- on every
+     refresh. */
+  .channel-bar span { flex: 1 1 100%; min-height: calc(2 * 1.5em); }
 }
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { transition: none !important; scroll-behavior: auto !important; } }
 </style>
@@ -211,8 +217,37 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
   function setChannelStatus(adapter, text, isError) {
     const node = el("channelStatus" + adapter);
     if (!node) return;
-    node.textContent = text;
+    if (node.textContent !== text) node.textContent = text;
     node.classList.toggle("error", !!isError);
+  }
+
+  // Sync a <select> with the server's options/value, but only touch the DOM
+  // when something actually changed, and never while the user is interacting
+  // with it. This runs on every 2s poll otherwise: rebuilding the options
+  // under an open mobile picker dismisses it (and can snap the value back),
+  // which is what made the selector jump on refresh. A change that lands
+  // while a select is focused is picked up by the next poll after blur.
+  function syncSelect(select, options, value) {
+    if (!select || document.activeElement === select) return;
+    const current = select.options;
+    const unchanged = current.length === options.length &&
+      options.every((opt, i) => current[i].value === opt.value && current[i].textContent === opt.label);
+    if (!unchanged) {
+      const fragment = document.createDocumentFragment();
+      options.forEach((opt) => {
+        const option = document.createElement("option");
+        option.value = opt.value;
+        option.textContent = opt.label;
+        fragment.appendChild(option);
+      });
+      select.textContent = "";
+      select.appendChild(fragment);
+    }
+    if (value && select.value !== value && options.some((opt) => opt.value === value)) {
+      select.value = value;
+    }
+    const disabled = !options.length;
+    if (select.disabled !== disabled) select.disabled = disabled;
   }
 
   function renderAdapterControls(entry, channels, encoders) {
@@ -220,32 +255,20 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     const shown = entry.desired || entry.channel || "";
     const label = el("channelLabel" + adapter);
     if (label) {
-      label.textContent = "Adapter " + adapter + (shown ? " — " + shown : "");
+      const labelText = "Adapter " + adapter + (shown ? " — " + shown : "");
+      if (label.textContent !== labelText) label.textContent = labelText;
     }
     const select = el("channelSelect" + adapter);
     if (select && Array.isArray(channels)) {
-      select.textContent = "";
-      channels.forEach((name) => {
-        const option = document.createElement("option");
-        option.value = name;
-        option.textContent = name;
-        select.appendChild(option);
-      });
-      if (shown && channels.includes(shown)) select.value = shown;
-      select.disabled = !channels.length;
+      syncSelect(select, channels.map((name) => ({ value: name, label: name })), shown);
     }
     const shownEncoder = entry.desiredEncoder || entry.encoder || "";
     const encoderSelect = el("encoderSelect" + adapter);
     if (encoderSelect && Array.isArray(encoders)) {
-      encoderSelect.textContent = "";
-      encoders.forEach((enc) => {
-        const option = document.createElement("option");
-        option.value = typeof enc === "string" ? enc : enc.id;
-        option.textContent = typeof enc === "string" ? enc : (enc.label || enc.id);
-        encoderSelect.appendChild(option);
-      });
-      if (shownEncoder) encoderSelect.value = shownEncoder;
-      encoderSelect.disabled = !encoders.length;
+      syncSelect(encoderSelect, encoders.map((enc) => ({
+        value: typeof enc === "string" ? enc : enc.id,
+        label: typeof enc === "string" ? enc : (enc.label || enc.id)
+      })), shownEncoder);
     }
     if (shown) {
       let text = "Streaming " + shown + " on /" + adapter;
