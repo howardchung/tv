@@ -12,7 +12,7 @@ import time
 from collections import deque
 from email.utils import formatdate, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CHANNELS_FILE = os.path.join(HERE, 'channels.conf')
@@ -894,8 +894,19 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
 
-        if path in ('/', '/index.html'):
-            self.send_file(INDEX_FILE, 'text/html; charset=utf-8')
+        if path == '/' or path.lower().endswith(('.html', '.htm')):
+            # Serve any HTML page next to tv.py (index.html, mpeg.html, ...);
+            # '/' is the index page. The resolved path is confined to HERE
+            # so '..' segments cannot escape it.
+            if path == '/':
+                html_path = INDEX_FILE
+            else:
+                rel = unquote(path).lstrip('/')
+                html_path = os.path.normpath(os.path.join(HERE, rel))
+                if os.path.commonpath([HERE, html_path]) != HERE:
+                    self.send_json(404, {'error': 'not found'})
+                    return
+            self.send_file(html_path, 'text/html; charset=utf-8')
         elif path in ('/api/state', '/api/channels'):
             self.send_json(200, get_state())
         elif path == '/api/channel':
