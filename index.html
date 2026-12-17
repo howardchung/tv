@@ -130,6 +130,8 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
         <select data-channel-select="0" id="channelSelect0" disabled><option>Loading channels…</option></select>
         <label for="encoderSelect0">Encoder</label>
         <select data-encoder-select="0" id="encoderSelect0" disabled><option>Loading encoders…</option></select>
+        <label for="bitrateSelect0">Bitrate</label>
+        <select data-bitrate-select="0" id="bitrateSelect0" disabled><option>Loading…</option></select>
         <span id="channelStatus0">Contacting server…</span>
       </div>
 
@@ -161,6 +163,8 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
         <select data-channel-select="1" id="channelSelect1" disabled><option>Loading channels…</option></select>
         <label for="encoderSelect1">Encoder</label>
         <select data-encoder-select="1" id="encoderSelect1" disabled><option>Loading encoders…</option></select>
+        <label for="bitrateSelect1">Bitrate</label>
+        <select data-bitrate-select="1" id="bitrateSelect1" disabled><option>Loading…</option></select>
         <span id="channelStatus1">Contacting server…</span>
       </div>
 
@@ -206,6 +210,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
   const STREAMS = ["0", "1"];
   const currentChannels = { "0": "", "1": "" };
   const currentEncoders = { "0": "", "1": "" };
+  const currentBitrates = { "0": "", "1": "" };
   const GROUP_IDS = { "0": [1, 2, 3], "1": [4, 5, 6] };
 
   const streamUrls = (stream) => ({
@@ -250,7 +255,7 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
     if (select.disabled !== disabled) select.disabled = disabled;
   }
 
-  function renderAdapterControls(entry, channels, encoders) {
+  function renderAdapterControls(entry, channels, encoders, bitrates) {
     const adapter = String(entry.adapter);
     const shown = entry.desired || entry.channel || "";
     const label = el("channelLabel" + adapter);
@@ -270,6 +275,20 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
         label: typeof enc === "string" ? enc : (enc.label || enc.id)
       })), shownEncoder);
     }
+    const shownBitrate = entry.desiredBitrate || entry.bitrate ? String(entry.desiredBitrate || entry.bitrate) : "";
+    const bitrateSelect = el("bitrateSelect" + adapter);
+    if (bitrateSelect && Array.isArray(bitrates)) {
+      const opts = bitrates.map((b) => ({
+        value: String(typeof b === "object" ? b.value : b),
+        label: typeof b === "object" ? (b.label || (b.value + " kbps")) : (b + " kbps")
+      }));
+      if (shownBitrate && !opts.some((opt) => opt.value === shownBitrate)) {
+        opts.push({ value: shownBitrate, label: shownBitrate + " kbps" });
+        opts.sort((a, b) => Number(a.value) - Number(b.value));
+      }
+      syncSelect(bitrateSelect, opts, shownBitrate);
+      if (shownEncoder === "copy") bitrateSelect.disabled = true;
+    }
     if (shown) {
       let text = "Streaming " + shown + " on /" + adapter;
       if (entry.bitrateKbps) text += " · " + entry.bitrateKbps + " kbps";
@@ -281,13 +300,14 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
   }
 
   function renderChannelControls(state) {
-    (state.adapters || []).forEach((entry) => renderAdapterControls(entry, state.channels, state.encoders));
+    (state.adapters || []).forEach((entry) => renderAdapterControls(entry, state.channels, state.encoders, state.bitrates));
   }
 
   function applyState(state) {
     (state.adapters || []).forEach((entry) => {
       currentChannels[String(entry.stream)] = entry.channel || entry.desired || "";
       currentEncoders[String(entry.stream)] = entry.encoder || entry.desiredEncoder || "";
+      currentBitrates[String(entry.stream)] = entry.bitrate || entry.desiredBitrate ? String(entry.bitrate || entry.desiredBitrate) : "";
     });
     renderChannelControls(state);
   }
@@ -319,11 +339,15 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
 
   async function applyConfigChange(adapter, patch) {
     adapter = String(adapter);
-    const kind = patch.channel !== undefined ? "channel" : "encoder";
-    const value = patch[kind];
-    const currentByKind = kind === "channel" ? currentChannels : currentEncoders;
+    const kind = patch.channel !== undefined ? "channel" : patch.encoder !== undefined ? "encoder" : "bitrate";
+    const value = String(patch[kind] ?? "");
+    const currentByKind = { channel: currentChannels, encoder: currentEncoders, bitrate: currentBitrates }[kind];
     if (!value || value === currentByKind[adapter]) return;
-    const switchingText = (kind === "channel" ? "Switching to " : "Switching encoder to ") + value + "…";
+    const switchingText = kind === "channel"
+      ? "Switching to " + value + "…"
+      : kind === "encoder"
+        ? "Switching encoder to " + value + "…"
+        : "Switching bitrate to " + value + " kbps…";
     setChannelStatus(adapter, switchingText, false);
     try {
       const res = await fetch("/api/channel", {
@@ -341,14 +365,16 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
       setTimeout(() => (GROUP_IDS[adapter] || []).forEach((id) => { if (initializers[id]) initializers[id](); }), 1500);
     } catch (error) {
       console.error("Configuration change failed:", error);
-      setChannelStatus(adapter, (kind === "channel" ? "Channel" : "Encoder") + " change failed: " + error.message, true);
-      const select = el((kind === "channel" ? "channelSelect" : "encoderSelect") + adapter);
+      const label = kind === "channel" ? "Channel" : kind === "encoder" ? "Encoder" : "Bitrate";
+      setChannelStatus(adapter, label + " change failed: " + error.message, true);
+      const select = el(kind + "Select" + adapter);
       if (select && currentByKind[adapter]) select.value = currentByKind[adapter];
     }
   }
 
   const changeChannel = (adapter, name) => applyConfigChange(adapter, { channel: name });
   const changeEncoder = (adapter, encoder) => applyConfigChange(adapter, { encoder: encoder });
+  const changeBitrate = (adapter, bitrate) => applyConfigChange(adapter, { bitrate: Number(bitrate) });
 
   const resources = {};
   const el = (id) => document.getElementById(id);
@@ -677,6 +703,10 @@ video { display: block; width: 100%; height: 100%; object-fit: contain; backgrou
 
   document.querySelectorAll("[data-encoder-select]").forEach((select) => {
     select.addEventListener("change", () => changeEncoder(select.dataset.encoderSelect, select.value));
+  });
+
+  document.querySelectorAll("[data-bitrate-select]").forEach((select) => {
+    select.addEventListener("change", () => changeBitrate(select.dataset.bitrateSelect, select.value));
   });
 
   Object.keys(initializers).forEach((id) => reportVideoEvents(el("video" + id), id));

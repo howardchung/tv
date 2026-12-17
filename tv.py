@@ -71,42 +71,83 @@ CHANNEL_LIST = load_channels()
 CHANNEL_SET = set(CHANNEL_LIST)
 
 # Encoder presets selectable in the web UI: id -> (label, ffmpeg video args).
+# All re-encoding presets use constant bitrate (CBR) with {bitrate} substituted
+# in kbps from the adapter's configured bitrate (default 5000 kbps).
 ENCODERS = {
-    'hevc_vaapi': ('HEVC · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v hevc_vaapi -sei -a53_cc -g 30 -qp 23'),
-    'libx264': ('H.264 · libx264 (software)', '-c:v libx264 -profile:v main -preset veryfast -x264-params "keyint=30:scenecut=0" -crf 23 -g 30'),
-    'h264_vaapi': ('H.264 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v h264_vaapi -sei -a53_cc -g 30 -qp 23'),
-    'libx265': ('HEVC · libx265 (software)', '-c:v libx265 -preset veryfast -x265-params "keyint=30" -crf 30'),
-    'av1_vaapi': ('AV1 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v av1_vaapi -sei -a53_cc -g 30 -qp 23'),
-    'libsvtav1': ('AV1 · SVT-AV1 (software)', '-c:v libsvtav1 -g 30 -preset 11'),  # -preset 9 for decent quality but requires a lot of CPU
-    'h264_nvenc': ('H.264 · NVENC (hardware)', '-c:v h264_nvenc -extra_sei 0 -cq 23 -g 30'),
-    'hevc_nvenc': ('HEVC · NVENC (hardware)', '-c:v hevc_nvenc -extra_sei 0 -cq 23 -g 30'),  # -extra_sei 0: needed (see test.sh), else A53 SEI from the input breaks the output
-    'av1_nvenc': ('AV1 · NVENC (hardware)', '-c:v av1_nvenc -extra_sei 0 -cq 23 -g 30'),
+    'av1_nvenc': ('AV1 · NVENC (hardware)', '-c:v av1_nvenc -extra_sei 0 -rc cbr -b:v {bitrate}k -maxrate {bitrate}k -bufsize {bitrate}k -g 30'),
+    'h264_nvenc': ('H.264 · NVENC (hardware)', '-c:v h264_nvenc -extra_sei 0 -rc cbr -b:v {bitrate}k -maxrate {bitrate}k -bufsize {bitrate}k -g 30'),
+    'hevc_nvenc': ('HEVC · NVENC (hardware)', '-c:v hevc_nvenc -extra_sei 0 -rc cbr -b:v {bitrate}k -maxrate {bitrate}k -bufsize {bitrate}k -g 30'),  # -extra_sei 0: needed (see test.sh), else A53 SEI from the input breaks the output
+    'av1_vaapi': ('AV1 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v av1_vaapi -sei -a53_cc -g 30 -rc_mode CBR -b:v {bitrate}k -maxrate {bitrate}k -bufsize {bitrate}k'),
+    'h264_vaapi': ('H.264 · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v h264_vaapi -sei -a53_cc -g 30 -rc_mode CBR -b:v {bitrate}k -maxrate {bitrate}k -bufsize {bitrate}k'),
+    'hevc_vaapi': ('HEVC · VAAPI (hardware)', '-vaapi_device /dev/dri/renderD128 -vf \'format=nv12,hwupload\' -c:v hevc_vaapi -sei -a53_cc -g 30 -rc_mode CBR -b:v {bitrate}k -maxrate {bitrate}k -bufsize {bitrate}k'),
+    'libsvtav1': ('AV1 · SVT-AV1 (software)', '-c:v libsvtav1 -g 30 -preset 11 -svtav1-params rc=2 -b:v {bitrate}k -bufsize {bitrate}k'),  # -preset 9 for decent quality but requires a lot of CPU
+    'libx264': ('H.264 · libx264 (software)', '-c:v libx264 -profile:v main -preset veryfast -x264-params "keyint=30:scenecut=0" -b:v {bitrate}k -minrate {bitrate}k -maxrate {bitrate}k -bufsize {bitrate}k -g 30'),
+    'libx265': ('HEVC · libx265 (software)', '-c:v libx265 -preset veryfast -x265-params "keyint=30" -b:v {bitrate}k -minrate {bitrate}k -maxrate {bitrate}k -bufsize {bitrate}k'),
     'copy': ('Stream copy (no re-encode)', '-c:v copy'),
 }
 # Per-adapter defaults when neither env nor persisted state says otherwise.
 DEFAULT_ENCODERS = {'0': 'hevc_vaapi', '1': 'hevc_vaapi'}
 
+# CBR video bitrate options (in kbps) offered in the web UI, and bounds for
+# values accepted from env vars, persisted state, or the API.
+DEFAULT_BITRATE = 5000
+MIN_BITRATE = 100
+MAX_BITRATE = 50000
+BITRATE_OPTIONS = [500, 1000, 1500, 2000, 2500, 3000, 4000, 5000, 6000, 8000, 10000, 12000, 15000, 20000]
+
+
+def parse_bitrate(value):
+    """Parse a bitrate value into integer kbps within [MIN_BITRATE, MAX_BITRATE], or None."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        kbps = value
+    elif isinstance(value, str):
+        s = value.strip().lower()
+        if not s:
+            return None
+        mult = 1
+        if s.endswith('kbps'):
+            s = s[:-4].strip()
+        elif s.endswith('k'):
+            s = s[:-1].strip()
+        elif s.endswith('mbps'):
+            s = s[:-4].strip()
+            mult = 1000
+        elif s.endswith('m'):
+            s = s[:-1].strip()
+            mult = 1000
+        try:
+            kbps = int(round(float(s) * mult)) if mult > 1 else int(s)
+        except ValueError:
+            return None
+    else:
+        return None
+    if MIN_BITRATE <= kbps <= MAX_BITRATE:
+        return kbps
+    return None
+
 
 def load_persisted_state(path=STATE_FILE, quiet=False):
-    """Persisted (channels, encoders) per adapter from the state file.
+    """Persisted (channels, encoders, bitrates) per adapter from the state file.
 
-    Current format: {"adapters": {"0": {"channel": ..., "encoder": ...}, ...}}.
+    Current format: {"adapters": {"0": {"channel": ..., "encoder": ..., "bitrate": ...}, ...}}.
     The previous flat format {"0": channel, ...} is still understood.
     """
     try:
         with open(path) as f:
             data = json.load(f)
     except FileNotFoundError:
-        return {}, {}
+        return {}, {}, {}
     except (OSError, ValueError) as e:
         if not quiet:
             print(f"Ignoring unreadable state file {path}: {e}")
-        return {}, {}
+        return {}, {}, {}
     if not isinstance(data, dict):
         if not quiet:
             print(f"Ignoring malformed state file {path}: expected a JSON object")
-        return {}, {}
-    channels, encoders = {}, {}
+        return {}, {}, {}
+    channels, encoders, bitrates = {}, {}, {}
     adapters = data.get('adapters')
     if isinstance(adapters, dict):
         for key, value in adapters.items():
@@ -115,14 +156,17 @@ def load_persisted_state(path=STATE_FILE, quiet=False):
                     channels[str(key)] = value['channel']
                 if isinstance(value.get('encoder'), str):
                     encoders[str(key)] = value['encoder']
+                parsed_br = parse_bitrate(value.get('bitrate'))
+                if parsed_br is not None:
+                    bitrates[str(key)] = parsed_br
             elif isinstance(value, str):
                 channels[str(key)] = value
-        return channels, encoders
+        return channels, encoders, bitrates
     # Legacy flat format: {adapter: channel}
-    return {str(k): v for k, v in data.items() if isinstance(v, str)}, {}
+    return {str(k): v for k, v in data.items() if isinstance(v, str)}, {}, {}
 
 
-PERSISTED_CHANNELS, PERSISTED_ENCODERS = load_persisted_state()
+PERSISTED_CHANNELS, PERSISTED_ENCODERS, PERSISTED_BITRATES = load_persisted_state()
 _save_lock = threading.Lock()
 
 
@@ -132,15 +176,18 @@ def save_persisted_channels():
     with _save_lock:
         with state_lock:
             current = {a: {'channel': tuners[a].desired,
-                           'encoder': tuners[a].desired_encoder} for a in ADAPTERS}
-        old_channels, old_encoders = load_persisted_state(quiet=True)
+                           'encoder': tuners[a].desired_encoder,
+                           'bitrate': tuners[a].desired_bitrate} for a in ADAPTERS}
+        old_channels, old_encoders, old_bitrates = load_persisted_state(quiet=True)
         adapters = {}
-        for a in set(old_channels) | set(old_encoders) | set(current):
+        for a in set(old_channels) | set(old_encoders) | set(old_bitrates) | set(current):
             entry = {}
             if a in old_channels:
                 entry['channel'] = old_channels[a]
             if a in old_encoders:
                 entry['encoder'] = old_encoders[a]
+            if a in old_bitrates:
+                entry['bitrate'] = old_bitrates[a]
             adapters[a] = entry
         for a, entry in current.items():
             adapters[a].update(entry)
@@ -207,6 +254,29 @@ def initial_encoder_for(adapter):
     if persisted:
         print(f"Ignoring unknown persisted encoder {persisted!r} for adapter {adapter}")
     return DEFAULT_ENCODERS.get(adapter, 'hevc_vaapi')
+
+
+def initial_bitrate_for(adapter):
+    """Initial video bitrate (kbps), in precedence order:
+    1. explicit $TV_BITRATE_<adapter> (or $TV_BITRATE in single-adapter mode)
+    2. the persisted selection from STATE_FILE
+    3. DEFAULT_BITRATE
+    """
+    explicit_raw = os.environ.get(f'TV_BITRATE_{adapter}', '')
+    if not explicit_raw and len(ADAPTERS) == 1:
+        explicit_raw = os.environ.get('TV_BITRATE', '')
+    explicit = parse_bitrate(explicit_raw)
+    persisted = PERSISTED_BITRATES.get(adapter)
+    if explicit is not None:
+        if persisted is not None and persisted != explicit:
+            print(f"Adapter {adapter}: initial bitrate {explicit}k overrides persisted {persisted}k")
+        return explicit
+    if explicit_raw:
+        print(f"Ignoring invalid initial bitrate {explicit_raw!r} for adapter {adapter}")
+    if persisted is not None:
+        print(f"Adapter {adapter}: restored persisted bitrate {persisted}k")
+        return persisted
+    return DEFAULT_BITRATE
 
 
 # Only restart on "Non-monotonic DTS" after this many seconds of uptime,
@@ -461,6 +531,8 @@ class Tuner:
         self.desired = self.current
         self.encoder = initial_encoder_for(adapter)
         self.desired_encoder = self.encoder
+        self.bitrate = initial_bitrate_for(adapter)
+        self.desired_bitrate = self.bitrate
         self.restart_requested = threading.Event()
         self.restart_not_before = 0.0
 
@@ -483,6 +555,7 @@ class Tuner:
         return {'adapter': int(self.adapter), 'stream': self.name,
                 'channel': self.current, 'desired': self.desired,
                 'encoder': self.encoder, 'desiredEncoder': self.desired_encoder,
+                'bitrate': self.bitrate, 'desiredBitrate': self.desired_bitrate,
                 'generation': self.gen_token,
                 'bitrateKbps': self.ts_counter.kbps(),
                 'rawBitrateKbps': self.raw_counter.kbps()}
@@ -494,14 +567,21 @@ tuners = {a: Tuner(a) for a in ADAPTERS}
 def get_state():
     with state_lock:
         adapters = [tuners[a].to_json() for a in ADAPTERS]
-    # List encoders grouped by codec (the label prefix before ' · '), then by
-    # label within each codec. 'Stream copy' has no ' · ', so its whole label
-    # is its sort group and it lands last.
-    encoders = [{'id': k, 'label': v[0]} for k, v in sorted(
-        ENCODERS.items(),
-        key=lambda item: (item[1][0].split(' · ', 1)[0].lower(), item[1][0].lower()))]
+    # List encoders grouped by encoder backend (hardware backends alphabetically,
+    # then software encoders, then Stream copy), and by codec within each group.
+    def encoder_sort_key(item):
+        label = item[1][0]
+        if ' · ' not in label:
+            return (2, '', label.lower())
+        codec, backend = label.split(' · ', 1)
+        if '(software)' in backend:
+            return (1, '', codec.lower())
+        return (0, backend.lower(), codec.lower())
+
+    encoders = [{'id': k, 'label': v[0]} for k, v in sorted(ENCODERS.items(), key=encoder_sort_key)]
+    bitrates = [{'value': b, 'label': f'{b} kbps'} for b in BITRATE_OPTIONS]
     return {'adapters': adapters, 'channels': CHANNEL_LIST,
-            'encoders': encoders}
+            'encoders': encoders, 'bitrates': bitrates}
 
 
 def resolve_tuner(adapter_name):
@@ -513,10 +593,10 @@ def resolve_tuner(adapter_name):
     return tuners.get(str(adapter_name))
 
 
-def request_config(adapter_name, channel_name=None, encoder_name=None):
-    """Record a channel and/or encoder change from the web UI.
+def request_config(adapter_name, channel_name=None, encoder_name=None, bitrate=None):
+    """Record a channel, encoder, and/or bitrate change from the web UI.
 
-    Returns an error string, or None on success. Either field may be
+    Returns an error string, or None on success. Any field may be
     omitted (None/empty) to leave it unchanged.
     """
     tuner = resolve_tuner(adapter_name)
@@ -524,19 +604,27 @@ def request_config(adapter_name, channel_name=None, encoder_name=None):
         return f'unknown or missing adapter {adapter_name!r}'
     channel_name = channel_name or None
     encoder_name = encoder_name or None
+    bitrate_raw = None if bitrate in (None, '') else bitrate
+    bitrate_val = None
     if channel_name is not None and channel_name not in CHANNEL_SET:
         return f'unknown channel {channel_name!r}'
     if encoder_name is not None and encoder_name not in ENCODERS:
         return f'unknown encoder {encoder_name!r}'
-    if channel_name is None and encoder_name is None:
-        return 'nothing to change: supply channel and/or encoder'
+    if bitrate_raw is not None:
+        bitrate_val = parse_bitrate(bitrate_raw)
+        if bitrate_val is None:
+            return f'invalid bitrate {bitrate_raw!r} (expected {MIN_BITRATE}-{MAX_BITRATE} kbps)'
+    if channel_name is None and encoder_name is None and bitrate_val is None:
+        return 'nothing to change: supply channel, encoder, and/or bitrate'
     with state_lock:
         if channel_name is not None:
             tuner.desired = channel_name
         if encoder_name is not None:
             tuner.desired_encoder = encoder_name
+        if bitrate_val is not None:
+            tuner.desired_bitrate = bitrate_val
     print(f"Configuration change requested: adapter {tuner.adapter}, "
-          f"channel {channel_name!r}, encoder {encoder_name!r}")
+          f"channel {channel_name!r}, encoder {encoder_name!r}, bitrate {bitrate_val!r}")
     save_persisted_channels()
     return None
 
@@ -599,7 +687,7 @@ def launch(tuner):
     if tuner.encoder not in ENCODERS:
         print(f"[{name}] Unknown encoder {tuner.encoder!r}, falling back to default")
         tuner.encoder = DEFAULT_ENCODERS.get(tuner.adapter, 'hevc_vaapi')
-    encode = ENCODERS[tuner.encoder][1]
+    encode = ENCODERS[tuner.encoder][1].format(bitrate=tuner.bitrate)
 
     # -flags +global_header (below) puts SPS/PPS in the encoder extradata. Without it the tee muxer
     # gives the DASH muxer no extradata, so the MPD says codecs="avc1" instead of e.g. "avc1.4d401f".
@@ -640,7 +728,7 @@ def launch(tuner):
     tuner.restart_not_before = 0.0
     tuner.dts_times.clear()
     threading.Thread(target=read_stderr, args=(tuner, tuner.generation, ffmpeg.stderr), daemon=True).start()
-    print(f"[{name}] Pipeline started: adapter {tuner.adapter}, channel {channel!r}, encoder {tuner.encoder!r}, stream /{name}")
+    print(f"[{name}] Pipeline started: adapter {tuner.adapter}, channel {channel!r}, encoder {tuner.encoder!r}, bitrate {tuner.bitrate}k, stream /{name}")
 
 
 def cleanup_old_files():
@@ -910,10 +998,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ('/api/state', '/api/channels'):
             self.send_json(200, get_state())
         elif path == '/api/channel':
-            # GET alias: /api/channel?adapter=1&channel=KOMO&encoder=libx264
+            # GET alias: /api/channel?adapter=1&channel=KOMO&encoder=libx264&bitrate=5000
             qs = parse_qs(parsed.query)
             self.set_config(qs.get('adapter', [''])[0], qs.get('channel', [''])[0],
-                            qs.get('encoder', [''])[0])
+                            qs.get('encoder', [''])[0], qs.get('bitrate', [''])[0])
         else:
             name = os.path.basename(path)
             # Encoded MPEG-TS stream for a managed adapter: /0, /0.ts, /1, /1.ts, ...
@@ -946,8 +1034,8 @@ class Handler(BaseHTTPRequestHandler):
                     return
             self.send_json(404, {'error': 'not found'})
 
-    def set_config(self, adapter_name, channel_name, encoder_name):
-        error = request_config(adapter_name, channel_name, encoder_name)
+    def set_config(self, adapter_name, channel_name, encoder_name, bitrate=None):
+        error = request_config(adapter_name, channel_name, encoder_name, bitrate)
         if error is None:
             self.send_json(200, get_state())
         else:
@@ -966,12 +1054,15 @@ class Handler(BaseHTTPRequestHandler):
         adapter_name = ''
         channel_name = ''
         encoder_name = ''
+        bitrate = ''
         if 'application/json' in (self.headers.get('Content-Type') or ''):
             try:
                 data = json.loads(body)
                 adapter_name = str(data.get('adapter', ''))
                 channel_name = str(data.get('channel', ''))
                 encoder_name = str(data.get('encoder', ''))
+                raw_br = data.get('bitrate')
+                bitrate = '' if raw_br is None else raw_br
             except (ValueError, AttributeError):
                 self.send_json(400, {'error': 'invalid JSON body'})
                 return
@@ -980,7 +1071,8 @@ class Handler(BaseHTTPRequestHandler):
             adapter_name = qs.get('adapter', [''])[0]
             channel_name = qs.get('channel', [''])[0]
             encoder_name = qs.get('encoder', [''])[0]
-        self.set_config(adapter_name, channel_name, encoder_name)
+            bitrate = qs.get('bitrate', [''])[0]
+        self.set_config(adapter_name, channel_name, encoder_name, bitrate)
 
 
 def start_server(port, handler_class, label):
@@ -1026,9 +1118,12 @@ while True:
 
     for tuner in tuners.values():
         with state_lock:
-            if tuner.desired != tuner.current or tuner.desired_encoder != tuner.encoder:
+            if (tuner.desired != tuner.current
+                    or tuner.desired_encoder != tuner.encoder
+                    or tuner.desired_bitrate != tuner.bitrate):
                 tuner.current = tuner.desired
                 tuner.encoder = tuner.desired_encoder
+                tuner.bitrate = tuner.desired_bitrate
                 tuner.request_restart()
 
         # If any stage of this tuner's pipeline has exited, the stream is
